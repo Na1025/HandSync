@@ -1,0 +1,66 @@
+name: HandSync
+options:
+  bundleIdPrefix: com.test
+  deploymentTarget:
+    iOS: "14.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_BITCODE: "NO"
+
+targets:
+  HandSync:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Shared
+    dependencies:
+      - target: BroadcastExtension
+        embed: true
+    entitlements:
+      path: HandSync.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.test.handsync]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: 手牌同步
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        ITSAppUsesNonExemptEncryption: false
+
+  BroadcastExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Extension
+      - path: Shared
+    entitlements:
+      path: BroadcastExtension.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.test.handsync]
+    info:
+      path: Extension/Info.plist
+      properties:
+        CFBundleDisplayName: HandSync Broadcast
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+
+schemes:
+  HandSync:
+    build:
+      targets:
+        HandSync: all
+    run:
+      config: Debug
