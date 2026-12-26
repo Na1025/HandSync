@@ -61,7 +61,7 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     // MARK: - 视频帧
 
-    override func processVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+   func processVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         guard let processor = processor, let client = client else { return }
         // 节流前置检查：窗口未开直接丢弃（广播最高 60fps，先挡掉再谈压缩）
         guard processor.shouldProcess() else { return }
