@@ -68,7 +68,7 @@ final class SyncClient: NSObject {
             guard JSONSerialization.isValidJSONObject(obj),
                   let data = try? JSONSerialization.data(withJSONObject: obj),
                   let text = String(data: data, encoding: .utf8) else { return }
-            task.send(.text(text)) { [weak self] err in
+            task.send(.string(text)) { [weak self] err in
                 if let err = err, let self = self {
                     let now = CACurrentMediaTime() * 1000
                     if now - self.lastRoiDropLog > 1000 {
@@ -95,7 +95,7 @@ final class SyncClient: NSObject {
         task = t
         t.resume()
         receiveLoop(t)
-        t.send(.text(joinJson())) { [weak self, weak t] err in
+        t.send(.string(joinJson())) { [weak self, weak t] err in
             guard let self = self else { return }
             self.queue.async {
                 if err == nil && t === self.task {
@@ -162,7 +162,7 @@ final class SyncClient: NSObject {
             let obj: [String: Any] = ["type": "ping", "ts": Int64(Date().timeIntervalSince1970 * 1000)]
             if let d = try? JSONSerialization.data(withJSONObject: obj),
                let s = String(data: d, encoding: .utf8) {
-                t.send(.text(s)) { _ in }
+                t.send(.string(s)) { _ in }
             }
         }
         pingTimer = timer(every: 20) { [weak self] in
@@ -195,7 +195,7 @@ final class SyncClient: NSObject {
     }
 
     private func closeSocket(code: UInt16, reason: String) {
-        task?.cancel(with: .init(rawValue: code), reason: reason.data(using: .utf8))
+     task?.cancel(with: URLSessionWebSocketTask.CloseCode(rawValue: Int(code)) ?? .normalClosure, reason: reason.data(using: .utf8))
         task = nil
     }
 }
