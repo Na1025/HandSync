@@ -42,6 +42,9 @@ targets:
   BroadcastExtension:
     type: app-extension
     platform: iOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.test.HandSync.BroadcastExtension
     sources:
       - path: Extension
       - path: Shared
