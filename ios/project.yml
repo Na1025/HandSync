@@ -24,10 +24,6 @@ targets:
     dependencies:
       - target: BroadcastExtension
         embed: true
-    entitlements:
-      path: HandSync.entitlements
-      properties:
-        com.apple.security.application-groups: [group.com.test.handsync]
     info:
       path: App/Info.plist
       properties:
@@ -42,16 +38,9 @@ targets:
   BroadcastExtension:
     type: app-extension
     platform: iOS
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.test.HandSync.BroadcastExtension
     sources:
       - path: Extension
       - path: Shared
-    entitlements:
-      path: BroadcastExtension.entitlements
-      properties:
-        com.apple.security.application-groups: [group.com.test.handsync]
     info:
       path: Extension/Info.plist
       properties:
