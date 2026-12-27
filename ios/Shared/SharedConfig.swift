@@ -1,7 +1,9 @@
 import Foundation
 
-/// 发送端配置（App 写入 / Broadcast 扩展读取，经 App Group UserDefaults 共享）。
-/// 参数与 Android ceshi profile 一致：roiRect=(0.005,0.80,0.998,1.00)、maxWidth=1280、q=75、interval=200ms。
+/// 发送端配置。免 App Group 版：主 App 与广播扩展是两个隔离沙盒，无法共享 UserDefaults，
+/// 因此激活码/服务器/ROI/直传参数全部**编译进扩展二进制**（`fixed()` 返回的常量）；
+/// 主 App 只做展示与拉起广播，不再写入配置。参数与 Android ceshi profile 一致：
+/// roiRect=(0.005,0.80,0.998,1.00)、maxWidth=1280、q=75、interval=200ms。
 struct SenderConfig: Codable, Equatable {
     var serverUrl: String
     var roomId: String          // 6 位激活码（房间号）
@@ -54,16 +56,22 @@ struct SenderConfig: Codable, Equatable {
         trim = (try c.decodeIfPresent(String.self, forKey: .trim)) == "rect" ? "rect" : "row"
     }
 
-    static let appGroupId = "group.com.test.handsync"
+    /// 免 App Group 方案：激活码编译进二进制（换码改这一行重新出包即可）
+    static let fixedRoomId = "237102"
     static let defaultsKey = "senderConfig"
 
     static let defaultServerUrl = "ws://146.56.235.162:8080/ws"
+
+    /// 编译期固定配置（广播扩展 broadcastStarted 时直接使用，不读存储）
+    static func fixed() -> SenderConfig {
+        .makeDefault()
+    }
 
     /// 与 Android assets/profiles/ceshi.json 对齐的默认值
     static func makeDefault() -> SenderConfig {
         SenderConfig(
             serverUrl: defaultServerUrl,
-            roomId: "",
+            roomId: fixedRoomId,
             roiLeft: 0.005, roiTop: 0.80, roiRight: 0.998, roiBottom: 1.00,
             maxWidth: 1280, quality: 75, intervalMs: 200
         )
@@ -74,11 +82,12 @@ struct SenderConfig: Codable, Equatable {
             (roiRight - roiLeft) > 0.02 && (roiBottom - roiTop) > 0.01
     }
 
-    // ---- App Group 存取（扩展与 App 都用这一份） ----
+    // ---- 进程内存取（免 App Group：App 与扩展各存各的，互不可见）----
+    // 扩展进程用它持久化 senderId（同一安装保持不变）；senderConfig 已由 fixed() 取代
 
     static func load() -> SenderConfig {
-        guard let d = sharedDefaults()?.data(forKey: defaultsKey) else { return .makeDefault() }
-        return (try? JSONDecoder().decode(SenderConfig.self, from: d)) ?? .makeDefault()
+        guard let d = sharedDefaults()?.data(forKey: defaultsKey) else { return .fixed() }
+        return (try? JSONDecoder().decode(SenderConfig.self, from: d)) ?? .fixed()
     }
 
     static func save(_ c: SenderConfig) {
@@ -86,7 +95,7 @@ struct SenderConfig: Codable, Equatable {
         sharedDefaults()?.set(d, forKey: defaultsKey)
     }
 
-    /// senderId：首次生成 UUID 后固定（与 Android 的 senderId 语义一致）
+    /// senderId：首次生成 UUID 后固定（与 Android 的 senderId 语义一致；扩展进程内持久化）
     static func senderId() -> String {
         let d = sharedDefaults()
         if let s = d?.string(forKey: "senderId"), !s.isEmpty { return s }
@@ -96,6 +105,7 @@ struct SenderConfig: Codable, Equatable {
     }
 
     static func sharedDefaults() -> UserDefaults? {
-        UserDefaults(suiteName: appGroupId)
+        // 免 App Group：改用进程自己的标准 UserDefaults（各自沙盒内持久化）
+        UserDefaults.standard
     }
 }
