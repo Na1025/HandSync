@@ -2,8 +2,8 @@ import ReplayKit
 import os
 
 /// Broadcast Upload Extension 主类（ReplayKit 2）：游戏内"屏幕共享"时系统独立进程跑这里。
-/// 职责：读 App Group 配置 → 连 WebSocket 房间 → 每帧裁 ROI 实时直传 roi_frame；
-/// 结束广播时补发一帧 sharing=false 让对端隐藏（与 Android stopEverything 一致）。
+/// 职责：读编译期固定配置（免 App Group：激活码/服务器/ROI 均编译进二进制）→ 连 WebSocket 房间
+/// → 每帧裁 ROI 实时直传 roi_frame；结束广播时补发一帧 sharing=false 让对端隐藏（与 Android stopEverything 一致）。
 class SampleHandler: RPBroadcastSampleHandler {
 
     private var client: SyncClient?
@@ -14,19 +14,19 @@ class SampleHandler: RPBroadcastSampleHandler {
     // MARK: - 生命周期
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        let cfg = SenderConfig.load()
+        let cfg = SenderConfig.fixed()
         config = cfg
         guard cfg.roiValid else {
-            setStatus(.error, detail: "ROI 区域无效，请回 App 里重新校准", peers: 0)
+            setStatus(.error, detail: "ROI 配置无效（编译期常量错误）", peers: 0)
             finishBroadcastWithError(NSError(domain: "handsync", code: 1,
-                                             userInfo: [NSLocalizedDescriptionKey: "ROI 区域无效，请回 App 里校准后再开始广播"]))
+                                             userInfo: [NSLocalizedDescriptionKey: "ROI 配置无效，请检查编译期常量"]))
             return
         }
         let roomId = cfg.roomId.trimmingCharacters(in: .whitespaces)
         guard roomId.count == 6, roomId.allSatisfy(\.isNumber) else {
-            setStatus(.error, detail: "激活码未设置（6 位数字），请回 App 填写", peers: 0)
+            setStatus(.error, detail: "激活码未内置（6 位数字），请检查 fixedRoomId 常量", peers: 0)
             finishBroadcastWithError(NSError(domain: "handsync", code: 2,
-                                             userInfo: [NSLocalizedDescriptionKey: "请先在 App 里填写 6 位激活码"]))
+                                             userInfo: [NSLocalizedDescriptionKey: "编译期激活码无效，请检查 fixedRoomId"]))
             return
         }
         setStatus(.starting, detail: "广播已启动，连接服务器…", peers: 0)
@@ -61,7 +61,7 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     // MARK: - 视频帧
 
-   func processVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+    override func processVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         guard let processor = processor, let client = client else { return }
         // 节流前置检查：窗口未开直接丢弃（广播最高 60fps，先挡掉再谈压缩）
         guard processor.shouldProcess() else { return }
