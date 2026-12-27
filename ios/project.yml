@@ -41,6 +41,9 @@ targets:
     sources:
       - path: Extension
       - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.test.HandSync.BroadcastExtension
     info:
       path: Extension/Info.plist
       properties:
