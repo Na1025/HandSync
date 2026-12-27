@@ -1,4 +1,5 @@
 import ReplayKit
+import CoreMedia
 import os
 
 /// Broadcast Upload Extension 主类（ReplayKit 2）：游戏内"屏幕共享"时系统独立进程跑这里。
@@ -61,7 +62,9 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     // MARK: - 视频帧
 
-    override func processVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+    override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
+        // 只处理视频帧；系统可能同时回调音频（.audioApp = App 音频 / .audio = 麦克风），与手牌 ROI 无关，直接忽略
+        guard sampleBufferType == .video else { return }
         guard let processor = processor, let client = client else { return }
         // 节流前置检查：窗口未开直接丢弃（广播最高 60fps，先挡掉再谈压缩）
         guard processor.shouldProcess() else { return }
