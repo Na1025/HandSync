@@ -1,46 +1,40 @@
-name: Build Unsigned IPA
+name: build-ios-ipa
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
-
       - name: Install XcodeGen
         run: brew install xcodegen
-
       - name: Generate project
         working-directory: ios
         run: xcodegen generate
-
-      - name: Build unsigned archive
+      - name: Build unsigned archive (App + BroadcastExtension)
         working-directory: ios
         run: |
-          xcodebuild archive \
-            -project HandSync.xcodeproj \
-            -scheme HandSync \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -archivePath build/HandSync.xcarchive \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
-
-      - name: Pack unsigned IPA
-        working-directory: ios
+          xcodebuild -project HandSync.xcodeproj \
+            -scheme HandSync -configuration Release \
+            -archivePath build/HandSync.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" \
+            -destination 'generic/platform=iOS'
+      - name: Verify embedded extension
         run: |
-          mkdir -p build/Payload
-          cp -R build/HandSync.xcarchive/Products/Applications/HandSync.app build/Payload/
-          (cd build && zip -qry HandSync_unsigned.ipa Payload)
-
-      - name: Verify extension embedded
-        working-directory: ios
+          test -d ios/build/HandSync.xcarchive/Products/Applications/HandSync.app/PlugIns/BroadcastExtension.appex \
+            || { echo '!! PlugIns/BroadcastExtension.appex 缺失'; exit 1; }
+      - name: Export unsigned IPA
         run: |
-          unzip -l build/HandSync_unsigned.ipa | grep -q 'PlugIns/BroadcastExtension.appex' \
-            && echo "Extension OK" \
-            || (echo "Extension MISSING" && exit 1)
-
+          mkdir -p Payload
+          cp -R ios/build/HandSync.xcarchive/Products/Applications/HandSync.app Payload/
+          zip -qry HandSync_unsigned.ipa Payload
+          unzip -l HandSync_unsigned.ipa | grep -q 'PlugIns/BroadcastExtension.appex' \
+            || { echo '!! ipa 内无广播扩展'; exit 1; }
+          shasum -a 256 HandSync_unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: HandSync-unsigned-ipa
-          path: ios/build/HandSync_unsigned.ipa
+          name: HandSync_unsigned_ipa
+          path: HandSync_unsigned.ipa
