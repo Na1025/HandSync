@@ -13,8 +13,9 @@ import QuartzCore
 /// 发送时机：画面安静 ≥ stableMs 立即发；持续变化 ≥ forceSendMs(700ms) 兜底发当前帧；
 /// 所有发送受 intervalMs 节流（变化即发，最快 intervalMs 一帧）。
 final class FrameProcessor {
-    private let config: SenderConfig
+    private var config: SenderConfig
     private let ciContext: CIContext
+    private let lock = NSLock()                 // 保护 config 与稳定确认状态（cfg 热更新与采集线程并发）
 
     private var lastSendMs: Double = 0          // 最近一次发送时间（单调时钟 ms）
     private var lastProcMs: Double = 0          // 最近一次处理时间（采集节流，等价 Android 的 ROI_TICK_MS=100ms tick）
@@ -34,17 +35,28 @@ final class FrameProcessor {
 
     private func nowMs() -> Double { CACurrentMediaTime() * 1000 }
 
+    /// 热更新配置（ROI 校准下发时调用）：保留累计计数，重置稳定确认状态让下一帧按新 ROI 处理
+    func update(config: SenderConfig) {
+        lock.lock(); defer { lock.unlock() }
+        self.config = config
+        lastThumb = nil
+        lastChangeMs = 0
+        dirtySinceMs = 0
+        lastJpeg = nil
+        blackStreak = 0
+    }
+
     /// 处理一帧视频；返回 (jpeg, w, h) 表示需要发送（sharing=true），nil 表示本帧跳过。
     func process(_ sampleBuffer: CMSampleBuffer) -> (Data, Int, Int)? {
         autoreleasepool {
             let now0 = nowMs()
+            lock.lock(); let c = config; lock.unlock()
             lastProcMs = now0     // 采集节流（shouldProcess 100ms tick）；发送节流移到下面的发送点
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
             let bw = CVPixelBufferGetWidth(pixelBuffer)
             let bh = CVPixelBufferGetHeight(pixelBuffer)
 
             // ROI 像素区（归一化 → 像素，夹到画面内）
-            let c = config
             let x0 = max(0, min(bw - 1, Int((c.roiLeft * Double(bw)).rounded())))
             let x1 = max(x0 + 1, min(bw, Int((c.roiRight * Double(bw)).rounded())))
             let y0 = max(0, min(bh - 1, Int((c.roiTop * Double(bh)).rounded())))
