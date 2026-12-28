@@ -3,8 +3,10 @@ import CoreMedia
 import os
 
 /// Broadcast Upload Extension 主类（ReplayKit 2）：游戏内"屏幕共享"时系统独立进程跑这里。
-/// 职责：读编译期固定配置（免 App Group：激活码/服务器/ROI 均编译进二进制）→ 连 WebSocket 房间
-/// → 每帧裁 ROI 实时直传 roi_frame；结束广播时补发一帧 sharing=false 让对端隐藏（与 Android stopEverything 一致）。
+/// 职责：生效配置 = 主 App 校准下发（进程内持久化覆盖）→ 无则编译期常量 → 连 WebSocket 房间
+/// → 每帧裁 ROI 实时直传 roi_frame（sharing=true）；接收服务端下发的 cfg（ROI 热更新）与
+/// cmd{stop}（立即发 sharing=false 并结束广播，对应主 App「关闭发送」）；结束广播时补发一帧
+/// sharing=false 让对端隐藏（与 Android stopEverything 一致）。
 class SampleHandler: RPBroadcastSampleHandler {
 
     private var client: SyncClient?
@@ -15,7 +17,8 @@ class SampleHandler: RPBroadcastSampleHandler {
     // MARK: - 生命周期
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        let cfg = SenderConfig.fixed()
+        // 实际生效配置：主 App 校准下发的覆盖配置（扩展进程内持久化）优先，无则用编译期常量
+        let cfg = SenderConfig.active()
         config = cfg
         guard cfg.roiValid else {
             setStatus(.error, detail: "ROI 配置无效（编译期常量错误）", peers: 0)
@@ -30,8 +33,9 @@ class SampleHandler: RPBroadcastSampleHandler {
                                              userInfo: [NSLocalizedDescriptionKey: "编译期激活码无效，请检查 fixedRoomId"]))
             return
         }
+        let src = SenderConfig.loadOverride() != nil ? "calibrated" : "default"
         setStatus(.starting, detail: "广播已启动，连接服务器…", peers: 0)
-        os_log(.default, "broadcast started room=\(roomId, privacy: .public) roi=[\(cfg.roiLeft),\(cfg.roiTop),\(cfg.roiRight),\(cfg.roiBottom)] trim=\(cfg.trim, privacy: .public) stable=\(cfg.stableMs) interval=\(cfg.intervalMs)")
+        os_log(.default, "broadcast started src=\(src, privacy: .public) room=\(roomId, privacy: .public) roi=[\(cfg.roiLeft),\(cfg.roiTop),\(cfg.roiRight),\(cfg.roiBottom)] trim=\(cfg.trim, privacy: .public) stable=\(cfg.stableMs) interval=\(cfg.intervalMs)")
 
         let senderId = SenderConfig.senderId()
         let client = SyncClient(senderId: senderId)
@@ -43,9 +47,36 @@ class SampleHandler: RPBroadcastSampleHandler {
             case .stopped: self.setStatus(.idle, detail: detail, peers: peers)
             }
         }
+        client.onCommand = { [weak self] obj in
+            self?.handleCommand(obj)
+        }
         self.client = client
         client.connect(serverUrl: cfg.serverUrl, room: roomId)
         processor = FrameProcessor(config: cfg)
+    }
+
+    /// 服务端下发的控制消息：cfg=ROI 校准（热生效）；cmd{action:"stop"}=主 App「关闭发送」
+    private func handleCommand(_ obj: [String: Any]) {
+        guard let type = obj["type"] as? String else { return }
+        if type == "cmd" && (obj["action"] as? String) == "stop" {
+            os_log(.default, "stop command received -> sending sharing=false and finishing broadcast")
+            client?.sendRoiFrame(jpeg: Data(), width: 0, height: 0, sharing: false)
+            setStatus(.stopped, detail: "已停止（主 App 关闭发送）", peers: 0)
+            client?.disconnect()
+            client = nil
+            processor = nil
+            finishBroadcast()
+            return
+        }
+        if type == "cfg", let cfg = SenderConfig.fromServerCfg(obj) {
+            SenderConfig.saveOverride(cfg)
+            processor?.update(config: cfg)
+            config = cfg
+            os_log(.default, "cfg applied roi=[\(cfg.roiLeft),\(cfg.roiTop),\(cfg.roiRight),\(cfg.roiBottom)] trim=\(cfg.trim, privacy: .public) q=\(cfg.quality)")
+            setStatus(.live, detail: "配置已更新 roi=[\(cfg.roiLeft),\(cfg.roiTop),\(cfg.roiRight),\(cfg.roiBottom)] \(cfg.isRectTrim ? "矩形" : "横条")", peers: status.peerCount)
+        } else if type == "cfg" {
+            os_log(.info, "cfg rejected: invalid roi values")
+        }
     }
 
     override func broadcastPaused() {}
