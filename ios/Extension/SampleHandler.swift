@@ -65,7 +65,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             client?.disconnect()
             client = nil
             processor = nil
-       finishBroadcastWithError(NSError(domain: "HandSync", code: 0, userInfo: [NSLocalizedDescriptionKey: "stopped"]))
+            finishBroadcast()
             return
         }
         if type == "cfg", let cfg = SenderConfig.fromServerCfg(obj) {
