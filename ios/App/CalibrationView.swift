@@ -25,8 +25,11 @@ struct CalibrationView: View {
 
     private static func cfgToConfig(_ cfg: [String: Any]?) -> SenderConfig? {
         guard let cfg = cfg else { return nil }
-        func d(_ k: String, _ f: Double) -> Double { cfg[k] as? Double ?? cfg[k] as? Int.flatMap(Double.init) ?? f }
-        func i(_ k: String, _ f: Int) -> Int { cfg[k] as? Int ?? (cfg[k] as? Double).flatMap(Int.init) ?? f }
+       func d(_ k: String, _ f: Double) -> Double {
+    if let v = cfg[k] as? Double { return v }
+    if let v = cfg[k] as? Int { return Double(v) }
+    return f
+}
         return SenderConfig(
             serverUrl: SenderConfig.defaultServerUrl, roomId: SenderConfig.fixedRoomId,
             roiLeft: d("roiLeft", 0.005), roiTop: d("roiTop", 0.80),
