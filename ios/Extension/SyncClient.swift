@@ -202,7 +202,8 @@ final class SyncClient: NSObject {
     }
 
     private func closeSocket(code: UInt16, reason: String) {
-        task?.cancel(with: .init(rawValue: code), reason: reason.data(using: .utf8))
+     let closeCode = URLSessionWebSocketTask.CloseCode(rawValue: Int(code)) ?? .normalClosure
+task?.cancel(with: closeCode, reason: reason.data(using: .utf8))
         task = nil
     }
 }
