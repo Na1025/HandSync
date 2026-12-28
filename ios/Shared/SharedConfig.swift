@@ -59,6 +59,8 @@ struct SenderConfig: Codable, Equatable {
     /// 免 App Group 方案：激活码编译进二进制（换码改这一行重新出包即可）
     static let fixedRoomId = "237102"
     static let defaultsKey = "senderConfig"
+    static let overrideKey = "roiOverride"      // ROI 校准下发后的覆盖配置（扩展进程内持久化）
+    static let clientToken = "ios"              // join 时的角色标识：服务端据此识别 iOS 发送端（下发 cfg/stop）
 
     static let defaultServerUrl = "ws://146.56.235.162:8080/ws"
 
@@ -75,6 +77,44 @@ struct SenderConfig: Codable, Equatable {
             roiLeft: 0.005, roiTop: 0.80, roiRight: 0.998, roiBottom: 1.00,
             maxWidth: 1280, quality: 75, intervalMs: 200
         )
+    }
+
+    // ---- ROI 校准覆盖（免 App Group：主 App 经服务端 HTTP 下发 → 扩展收到后存这里）----
+    /// 实际生效配置：校准覆盖优先，无覆盖回落编译期常量
+    static func active() -> SenderConfig {
+        loadOverride() ?? .fixed()
+    }
+
+    /// 扩展进程内持久化校准配置（重启广播/杀进程后仍生效）
+    static func saveOverride(_ c: SenderConfig) {
+        guard let d = try? JSONEncoder().encode(c) else { return }
+        sharedDefaults()?.set(d, forKey: overrideKey)
+    }
+
+    static func loadOverride() -> SenderConfig? {
+        guard let d = sharedDefaults()?.data(forKey: overrideKey) else { return nil }
+        return try? JSONDecoder().decode(SenderConfig.self, from: d)
+    }
+
+    /// 恢复默认：删除覆盖配置
+    static func clearOverride() {
+        sharedDefaults()?.removeObject(forKey: overrideKey)
+    }
+
+    /// 由服务端下发的 cfg 消息构造配置（roomId/serverUrl 沿用编译期常量，防篡改）
+    static func fromServerCfg(_ obj: [String: Any]) -> SenderConfig? {
+        func d(_ key: String, _ dflt: Double) -> Double { obj[key] as? Double ?? obj[key] as? Int.flatMap(Double.init) ?? dflt }
+        func i(_ key: String, _ dflt: Int) -> Int { obj[key] as? Int ?? (obj[key] as? Double).flatMap(Int.init) ?? dflt }
+        let c = SenderConfig(
+            serverUrl: defaultServerUrl,
+            roomId: fixedRoomId,
+            roiLeft: d("roiLeft", 0.005), roiTop: d("roiTop", 0.80),
+            roiRight: d("roiRight", 0.998), roiBottom: d("roiBottom", 1.00),
+            maxWidth: i("maxWidth", 1280), quality: i("quality", 75),
+            intervalMs: i("intervalMs", 200), stableMs: i("stableMs", 250),
+            trim: obj["trim"] as? String ?? "row"
+        )
+        return c.roiValid ? c : nil
     }
 
     var roiValid: Bool {
