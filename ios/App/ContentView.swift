@@ -2,11 +2,15 @@ import SwiftUI
 import ReplayKit
 
 /// iOS 发送端主界面（免 App Group 版）：
-/// 激活码/服务器/ROI/直传参数全部编译进广播扩展二进制，主 App 无法向扩展传配置（沙盒隔离），
-/// 因此界面只负责展示固定配置与拉起系统广播选择器；扩展也回传不了状态，
-/// 广播中的连接/发送情况请在 Android 接收端上确认。
+/// 激活码/服务器编译进二进制；ROI 可在「ROI 校准」页框选后经服务端下发（扩展热生效）；
+/// 状态也经服务端轮询（免 App Group 无法直接回传）。发送流程：
+/// 点圆形按钮 → 系统弹窗选「手牌同步」开始广播 → 连接配对后自动 sharing=true 持续发 roi_frame；
+/// 「关闭发送」→ 服务端转 cmd{stop} → 扩展立即发 sharing=false 并结束广播 → 接收端隐藏。
 struct ContentView: View {
     private let extBundleId = Bundle.main.bundleIdentifier.map { $0 + ".BroadcastExtension" } ?? ""
+    @State private var status = ServerAPI.Status()
+    @State private var pollTimer: Timer?
+    @State private var stopHint = ""
 
     var body: some View {
         NavigationView {
@@ -20,43 +24,110 @@ struct ContentView: View {
                             .foregroundColor(.blue)
                     }
                     HStack {
-                        Text("服务器")
+                        Text("接收端")
                         Spacer()
-                        Text("默认（已内置）")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                        Text("Android 接收端填同一激活码")
+                            .font(.caption).foregroundColor(.secondary)
                     }
                 }
 
-                Section(header: Text("开始广播")) {
+                Section(header: Text("发送状态")) {
+                    HStack {
+                        Circle().fill(statusColor).frame(width: 10, height: 10)
+                        Text(statusText).font(.subheadline.weight(.medium))
+                        Spacer()
+                        if status.sharing {
+                            Text("已发 \(status.frames) 帧")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    if let age = status.lastFrameAgeMs, status.sharing {
+                        Text("最近帧 \(age)ms 前 · \(status.lastSize?.first ?? 0)×\(status.lastSize?.last ?? 0)")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                }
+
+                Section(header: Text("开启发送")) {
                     HStack(spacing: 16) {
                         BroadcastPickerView(preferredExtension: extBundleId)
                             .frame(width: 44, height: 44)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("点左侧圆形按钮开始").font(.headline)
-                            Text("系统弹窗选「手牌同步」→ 开始广播")
+                            Text("点左侧圆形按钮开启").font(.headline)
+                            Text("系统弹窗选「手牌同步」→ 开始广播，配对成功即自动共享")
                                 .font(.caption).foregroundColor(.secondary)
                         }
                     }
-                    Text("录屏请选「手机屏幕」（选「单个 App」会黑帧）；停止用控制中心红色按钮。广播是否成功以 Android 接收端画面为准。")
+                    Text("录屏请选「手机屏幕」（选「单个 App」会黑帧）。未点开启不会发送任何画面。")
+                        .font(.caption).foregroundColor(.secondary)
+                    Text("游戏内屏幕中央有悬浮控制条（开始/停止，可拖动）。注意它会出现在录屏画面里，请拖离底部手牌 ROI 区。")
                         .font(.caption).foregroundColor(.secondary)
                 }
 
-                Section(header: Text("使用说明")) {
-                    Text("""
-                    1. Android 接收端填同一激活码 \(SenderConfig.fixedRoomId)（建议先开）。
-                    2. 点上方圆形广播按钮 → 系统弹窗选「手牌同步」→ 开始广播。
-                    3. 切到游戏横屏游玩，手牌区域会实时传给接收端（自动去空白/纯色背景）。
-                    4. ROI 与直传参数已内置（横条模式，与 Android ceshi 配置一致）；
-                       换激活码/改参数需改源码重新出包。
-                    5. 断网自动重连；每次广播用同一 senderId。
-                    """)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                Section(header: Text("关闭发送")) {
+                    Button {
+                        stopHint = "发送中…"
+                        ServerAPI.stop(room: SenderConfig.fixedRoomId) { ok, msg in
+                            DispatchQueue.main.async { stopHint = ok ? "已停止，接收端已隐藏" : msg }
+                        }
+                    } label: {
+                        Text("关闭发送 / 停止共享")
+                            .frame(maxWidth: .infinity)
+                            .foregroundColor(.red)
+                    }
+                    if !stopHint.isEmpty {
+                        Text(stopHint).font(.caption).foregroundColor(.secondary)
+                    }
+                    Text("停止后立即通知接收端隐藏；也可用控制中心红色按钮结束广播，效果相同。")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+
+                Section(header: Text("ROI 校准")) {
+                    NavigationLink(destination: CalibrationView()) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("手牌区域框选 / 微调").font(.headline)
+                            Text("从相册截图或录像截帧框选手牌区域，横条/矩形模式可切换")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                    }
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
         }
         .navigationViewStyle(.stack)
+        .onAppear {
+            OverlayWindowController.shared.activate()   // 游戏内悬浮控制条 + 后台保活
+            startPolling()
+        }
+        .onDisappear(perform: stopPolling)
+    }
+
+    // ---- 状态轮询（经服务端 HTTP；扩展无法直接回传）----
+
+    private var statusText: String {
+        if !status.senderOnline { return "未连接（发送端未开启）" }
+        if !status.peerOnline { return "广播中 · 等待接收端加入" }
+        return status.sharing ? "共享中" : "已配对 · 未共享"
+    }
+
+    private var statusColor: Color {
+        if !status.senderOnline { return .gray }
+        if !status.peerOnline { return .orange }
+        return status.sharing ? .green : .blue
+    }
+
+    private func startPolling() {
+        stopPolling()
+        let room = SenderConfig.fixedRoomId
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
+            ServerAPI.status(room: room) { st in
+                DispatchQueue.main.async { status = st }
+            }
+        }
+        pollTimer?.fire()
+    }
+
+    private func stopPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
     }
 }
