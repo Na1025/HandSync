@@ -30,6 +30,13 @@ struct CalibrationView: View {
     if let v = cfg[k] as? Int { return Double(v) }
     return f
 }
+
+func i(_ k: String, _ f: Int) -> Int {
+    if let v = cfg[k] as? Int { return v }
+    if let v = cfg[k] as? Double { return Int(v) }
+    return f
+}
+        
         return SenderConfig(
             serverUrl: SenderConfig.defaultServerUrl, roomId: SenderConfig.fixedRoomId,
             roiLeft: d("roiLeft", 0.005), roiTop: d("roiTop", 0.80),
