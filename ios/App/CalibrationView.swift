@@ -92,7 +92,8 @@ struct CalibrationView: View {
                     save()
                 } label: {
                     Text("保存并下发到发送端")
-                        .frame(maxWidth: .infinity).fontWeight(.semibold)
+                        .fontWeight(.semibold)
+                        .frame(maxWidth: .infinity)
                 }
                 if !saveMsg.isEmpty {
                     Text(saveMsg).font(.caption).foregroundColor(.secondary)
