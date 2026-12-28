@@ -18,6 +18,11 @@ targets:
   HandSync:
     type: application
     platform: iOS
+    # bundle id 必须显式指定：扩展 id 必须是主 App id 的前缀延伸，否则 archive 校验报
+    # "Embedded binary's bundle identifier is not prefixed with the parent app's bundle identifier"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.test.HandSync
     sources:
       - path: App
       - path: Shared
@@ -44,6 +49,9 @@ targets:
   BroadcastExtension:
     type: app-extension
     platform: iOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.test.HandSync.BroadcastExtension
     sources:
       - path: Extension
       - path: Shared
