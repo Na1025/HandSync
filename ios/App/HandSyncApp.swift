@@ -15,7 +15,7 @@ struct HandSyncApp: App {
 /// 1) 建一个高层级 UIWindow（悬浮控制条：系统广播按钮 + 关闭发送），默认屏幕中间，可拖动；
 /// 2) 静音循环播放保活（后台音频模式），保证退到游戏里窗口仍渲染。
 /// 全程公开 API（UIWindow/AVAudioSession/AVAudioPlayer），无私有 API、无越狱、无自动点击。
-final class OverlayWindowController {
+final class OverlayWindowController: NSObject {
     static let shared = OverlayWindowController()
     private(set) var activated = false
     private var window: UIWindow?
