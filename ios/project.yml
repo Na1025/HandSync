@@ -34,6 +34,12 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         ITSAppUsesNonExemptEncryption: false
+        # 明文 HTTP/WS（ws://、http:// 服务器）必须放行，否则扩展连不上服务器、主 App 查不到状态
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        # 游戏内悬浮控制条：后台音频保活（静音循环），进程不挂窗口才持续渲染
+        UIBackgroundModes:
+          - audio
 
   BroadcastExtension:
     type: app-extension
@@ -41,13 +47,12 @@ targets:
     sources:
       - path: Extension
       - path: Shared
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.test.HandSync.BroadcastExtension
     info:
       path: Extension/Info.plist
       properties:
         CFBundleDisplayName: HandSync Broadcast
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
         NSExtension:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
