@@ -103,8 +103,17 @@ struct SenderConfig: Codable, Equatable {
 
     /// 由服务端下发的 cfg 消息构造配置（roomId/serverUrl 沿用编译期常量，防篡改）
     static func fromServerCfg(_ obj: [String: Any]) -> SenderConfig? {
-        func d(_ key: String, _ dflt: Double) -> Double { obj[key] as? Double ?? obj[key] as? Int.flatMap(Double.init) ?? dflt }
-        func i(_ key: String, _ dflt: Int) -> Int { obj[key] as? Int ?? (obj[key] as? Int).map(Double.init) ?? dflt }
+        func d(_ key: String, _ dflt: Double) -> Double {
+    if let v = obj[key] as? Double { return v }
+    if let v = obj[key] as? Int { return Double(v) }
+    return dflt
+}
+
+func i(_ key: String, _ dflt: Int) -> Int {
+    if let v = obj[key] as? Int { return v }
+    if let v = obj[key] as? Double { return Int(v) }
+    return dflt
+}
         let c = SenderConfig(
             serverUrl: defaultServerUrl,
             roomId: fixedRoomId,
