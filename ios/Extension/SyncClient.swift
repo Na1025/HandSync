@@ -8,6 +8,8 @@ final class SyncClient: NSObject {
     enum Phase { case connecting, connected, reconnecting, stopped }
 
     var onStatus: ((Phase, String, Int) -> Void)?      // (阶段, 详情, 对端数)
+    /// 服务端下发的 cfg（ROI 校准）/ cmd（stop 停止命令）等控制消息
+    var onCommand: (([String: Any]) -> Void)?
 
     private let queue = DispatchQueue(label: "handsync.sync")
     private var session: URLSession!
@@ -68,7 +70,7 @@ final class SyncClient: NSObject {
             guard JSONSerialization.isValidJSONObject(obj),
                   let data = try? JSONSerialization.data(withJSONObject: obj),
                   let text = String(data: data, encoding: .utf8) else { return }
-            task.send(.string(text)) { [weak self] err in
+            task.send(.text(text)) { [weak self] err in
                 if let err = err, let self = self {
                     let now = CACurrentMediaTime() * 1000
                     if now - self.lastRoiDropLog > 1000 {
@@ -95,7 +97,7 @@ final class SyncClient: NSObject {
         task = t
         t.resume()
         receiveLoop(t)
-        t.send(.string(joinJson())) { [weak self, weak t] err in
+        t.send(.text(joinJson())) { [weak self, weak t] err in
             guard let self = self else { return }
             self.queue.async {
                 if err == nil && t === self.task {
@@ -108,7 +110,9 @@ final class SyncClient: NSObject {
     }
 
     private func joinJson() -> String {
-        let obj: [String: Any] = ["type": "join", "roomId": roomId, "senderId": senderId]
+        // clientToken=ios：服务端据此识别 iOS 发送端（ROI 下发 / 停止命令 / 状态查询都定向给它）
+        let obj: [String: Any] = ["type": "join", "roomId": roomId, "senderId": senderId,
+                                  "clientToken": SenderConfig.clientToken]
         let d = try? JSONSerialization.data(withJSONObject: obj)
         return String(data: d ?? Data(), encoding: .utf8) ?? "{}"
     }
@@ -150,6 +154,9 @@ final class SyncClient: NSObject {
             os_log(.info, "server error: \(code) \(msg)")
             onStatus?(.reconnecting, "服务端错误 \(code)：\(msg)", 0)
             // ROOM_FULL / TOKEN_INVALID 等：按普通断线退避重连（房间 2 人满时服务端直接拒绝）
+        case "cfg", "cmd":
+            // cfg=ROI 校准配置下发；cmd{action:"stop"}=主 App 的「关闭发送」命令
+            onCommand?(obj)
         default:
             break   // pong / state / 对端 roi_frame：忽略
         }
@@ -162,7 +169,7 @@ final class SyncClient: NSObject {
             let obj: [String: Any] = ["type": "ping", "ts": Int64(Date().timeIntervalSince1970 * 1000)]
             if let d = try? JSONSerialization.data(withJSONObject: obj),
                let s = String(data: d, encoding: .utf8) {
-                t.send(.string(s)) { _ in }
+                t.send(.text(s)) { _ in }
             }
         }
         pingTimer = timer(every: 20) { [weak self] in
@@ -195,7 +202,7 @@ final class SyncClient: NSObject {
     }
 
     private func closeSocket(code: UInt16, reason: String) {
-     task?.cancel(with: URLSessionWebSocketTask.CloseCode(rawValue: Int(code)) ?? .normalClosure, reason: reason.data(using: .utf8))
+        task?.cancel(with: .init(rawValue: code), reason: reason.data(using: .utf8))
         task = nil
     }
 }
