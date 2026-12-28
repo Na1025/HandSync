@@ -65,7 +65,9 @@ class SampleHandler: RPBroadcastSampleHandler {
             client?.disconnect()
             client = nil
             processor = nil
-            finishBroadcast()
+            // ReplayKit 只有 finishBroadcastWithError 这一个结束接口；用用户主动停止的文案
+            finishBroadcastWithError(NSError(domain: "handsync", code: 0,
+                                             userInfo: [NSLocalizedDescriptionKey: "已停止共享"]))
             return
         }
         if type == "cfg", let cfg = SenderConfig.fromServerCfg(obj) {
