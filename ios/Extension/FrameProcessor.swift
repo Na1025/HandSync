@@ -24,6 +24,9 @@ final class FrameProcessor {
     private(set) var framesSent = 0
     private(set) var bytesTotal = 0
     private(set) var blackStreak = 0
+    private(set) var framesProc = 0            // 诊断：进入 process 的视频帧总数
+    private(set) var blackTotal = 0            // 诊断：被黑帧检测拦截的帧总数
+    private(set) var lastBW = 0, lastBH = 0    // 诊断：最近一帧的视频分辨率
     private var lastChangeMs: Double = 0        // 最近一次画面变化时间；0=尚未见过变化（首帧直接按稳定发送）
     private var dirtySinceMs: Double = 0        // 本轮持续变化的起点；>0 表示处于提牌/拖动等连续变化中
     private var lastThumb: [UInt8]?             // 上一帧缩略图（变化检测用）
@@ -55,6 +58,8 @@ final class FrameProcessor {
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
             let bw = CVPixelBufferGetWidth(pixelBuffer)
             let bh = CVPixelBufferGetHeight(pixelBuffer)
+            framesProc += 1
+            lastBW = bw; lastBH = bh
 
             // ROI 像素区（归一化 → 像素，夹到画面内）
             let x0 = max(0, min(bw - 1, Int((c.roiLeft * Double(bw)).rounded())))
@@ -64,9 +69,12 @@ final class FrameProcessor {
             let roiW = x1 - x0, roiH = y1 - y0
             guard roiW >= 16, roiH >= 8 else { return nil }
 
-            // 裁 ROI 并渲染成 RGBA8（CIImage 接管所有像素格式/色彩空间的差异）
+            // 裁 ROI 并渲染成 RGBA8（CIImage 接管所有像素格式/色彩空间的差异）。
+            // 关键：先平移到原点再裁剪——cropped(to:) 保留原坐标偏移，若直接以 (0,0) bounds 渲染
+            // 会与图像区域不重叠，得到全零像素（被黑帧检测拦截 → frames 永远 0）。
             let ci = CIImage(cvPixelBuffer: pixelBuffer)
-                .cropped(to: CGRect(x: CGFloat(x0), y: CGFloat(y0), width: CGFloat(roiW), height: CGFloat(roiH)))
+                .transformed(by: CGAffineTransform(translationX: -CGFloat(x0), y: -CGFloat(y0)))
+                .cropped(to: CGRect(x: 0, y: 0, width: CGFloat(roiW), height: CGFloat(roiH)))
             var rgba = [UInt8](repeating: 0, count: roiW * roiH * 4)
             ciContext.render(ci, toBitmap: &rgba, rowBytes: roiW * 4,
                              bounds: CGRect(x: 0, y: 0, width: CGFloat(roiW), height: CGFloat(roiH)),
@@ -75,6 +83,7 @@ final class FrameProcessor {
             // 黑帧检测：连续 10 帧全黑（游戏禁录/内容不可见），本帧不发
             if RoiTrim.isBlack(pixels: rgba, width: roiW, height: roiH) {
                 blackStreak += 1
+                blackTotal += 1
                 return nil
             }
             blackStreak = 0
