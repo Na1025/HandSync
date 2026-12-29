@@ -23,6 +23,8 @@ final class SyncClient: NSObject {
     private var pingTimer: DispatchSourceTimer?
     private var reconnectWork: DispatchWorkItem?
     private var lastRoiDropLog = 0.0
+    private var lastRealDbgMs: Double = 0    // 最近一次真实帧计数 dbg 的时间（存活基线避免盖掉真实计数）
+    private(set) var reconnects = 0          // 断线重连累计次数（诊断：alive 基线 dbg 的 black 哨兵 = -(reconnects+1)）
 
     init(senderId: String) {
         self.senderId = senderId
@@ -82,10 +84,12 @@ final class SyncClient: NSObject {
         }
     }
 
-    /// 诊断上报（约 3s 一条）：服务端存进 sender_status 的 diag，curl 可见，用于无 Mac 调试扩展链路
+    /// 诊断上报（约 3s 一条）：服务端存进 sender_status 的 diag，curl 可见，用于无 Mac 调试扩展链路。
+    /// proc>=0 为真实计数（来自视频帧回调）；proc<0 为基线哨兵：-3=join 确认后的启动基线，-1=心跳存活基线，-2=收到帧但实例未就绪（SampleHandler 上报）。
     func sendDbg(proc: Int, black: Int, blackStreak: Int, sent: Int, bw: Int, bh: Int) {
         queue.async { [weak self] in
             guard let self = self, let task = self.task else { return }
+            if proc >= 0 { self.lastRealDbgMs = CACurrentMediaTime() * 1000 }
             let obj: [String: Any] = [
                 "type": "dbg", "senderId": self.senderId,
                 "proc": proc, "black": black, "blackStreak": blackStreak,
@@ -181,6 +185,8 @@ final class SyncClient: NSObject {
 
     private func startTimers() {
         teardownTimers()
+        // 启动基线（proc=-3）：join 确认后立即上报一条，证明"dbg 链路 + 连接实例"通畅，与视频帧是否到达解耦
+        sendAliveDbg(proc: -3)
         heartbeatTimer = timer(every: 20) { [weak self] in
             guard let self = self, let t = self.task else { return }
             let obj: [String: Any] = ["type": "ping", "ts": Int64(Date().timeIntervalSince1970 * 1000)]
@@ -188,11 +194,23 @@ final class SyncClient: NSObject {
                let s = String(data: d, encoding: .utf8) {
                 t.send(.string(s)) { _ in }
             }
+            // 存活基线（proc=-1）：无帧时也持续上报，证明"连接活着但该实例没见到任何视频帧"；
+            // 有帧时 processSampleBuffer 的 3s 真实计数会覆盖它（10s 内上报过真实计数则跳过，避免来回覆盖）
+            if CACurrentMediaTime() * 1000 - self.lastRealDbgMs > 10000 {
+                self.sendAliveDbg(proc: -1)
+            }
         }
         pingTimer = timer(every: 20) { [weak self] in
             guard let self = self, let t = self.task else { return }
             t.sendPing(pongReceiveHandler: { _ in })
         }
+    }
+
+    /// 基线哨兵 dbg（不带真实帧计数）：black 用负数哨兵 -(断线重连次数+1)，
+    /// 真实 black 计数恒 ≥0 不会冲突；curl diag 里 black=-1 表示没断过线，-4 表示断过 3 次。
+    /// 掉线排查：接收端"掉线"只会由 iOS 连接断开（socket 断/被踢）触发，此计数直接量化断线频率。
+    private func sendAliveDbg(proc: Int) {
+        sendDbg(proc: proc, black: -(reconnects + 1), blackStreak: -1, sent: -1, bw: -1, bh: -1)
     }
 
     private func timer(every seconds: Int, _ block: @escaping () -> Void) -> DispatchSourceTimer {
@@ -210,6 +228,7 @@ final class SyncClient: NSObject {
 
     private func scheduleReconnect(_ detail: String) {
         if stopped { return }
+        reconnects += 1   // 断线计数：随下一条基线 dbg 上报（black 哨兵 = -(reconnects+1)）
         let delay = min(15.0, pow(2.0, Double(attempt)))
         attempt = min(attempt + 1, 6)
         onStatus?(.reconnecting, detail, 0)
