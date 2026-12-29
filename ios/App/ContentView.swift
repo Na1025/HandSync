@@ -120,7 +120,11 @@ struct ContentView: View {
         let room = SenderConfig.fixedRoomId
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
             ServerAPI.status(room: room) { st in
-                DispatchQueue.main.async { status = st }
+                DispatchQueue.main.async {
+                    status = st
+                    // 同步驱动悬浮圆钮：扩展上线(广播中)→「停止」，下线→「开始」
+                    OverlayVM.shared.broadcasting = st.senderOnline
+                }
             }
         }
         pollTimer?.fire()
