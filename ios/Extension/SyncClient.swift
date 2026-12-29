@@ -82,6 +82,23 @@ final class SyncClient: NSObject {
         }
     }
 
+    /// 诊断上报（约 3s 一条）：服务端存进 sender_status 的 diag，curl 可见，用于无 Mac 调试扩展链路
+    func sendDbg(proc: Int, black: Int, blackStreak: Int, sent: Int, bw: Int, bh: Int) {
+        queue.async { [weak self] in
+            guard let self = self, let task = self.task else { return }
+            let obj: [String: Any] = [
+                "type": "dbg", "senderId": self.senderId,
+                "proc": proc, "black": black, "blackStreak": blackStreak,
+                "sent": sent, "bw": bw, "bh": bh,
+                "ts": Int64(Date().timeIntervalSince1970 * 1000),
+            ]
+            guard JSONSerialization.isValidJSONObject(obj),
+                  let data = try? JSONSerialization.data(withJSONObject: obj),
+                  let text = String(data: data, encoding: .utf8) else { return }
+            task.send(.string(text), completionHandler: nil)
+        }
+    }
+
     // ------------------------------------------------------------ 内部实现
 
     private func openSocket() {
