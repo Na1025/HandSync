@@ -13,6 +13,7 @@ enum ServerAPI {
         var lastFrameAgeMs: Int?
         var lastSize: [Int]?
         var cfg: [String: Any]?
+        var diag: [String: Any]?
     }
 
     /// ws://host:port/ws → http://host:port
@@ -55,6 +56,7 @@ enum ServerAPI {
                 st.lastFrameAgeMs = obj["lastFrameAgeMs"] as? Int
                 st.lastSize = obj["lastSize"] as? [Int]
                 st.cfg = obj["cfg"] as? [String: Any]
+                st.diag = obj["diag"] as? [String: Any]
             }
             completion(st)
         }
