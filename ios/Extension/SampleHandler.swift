@@ -99,15 +99,20 @@ class SampleHandler: RPBroadcastSampleHandler {
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         // 只处理视频帧；系统可能同时回调音频（.audioApp = App 音频 / .audio = 麦克风），与手牌 ROI 无关，直接忽略
         guard sampleBufferType == .video else { return }
-        guard let processor = processor, let client = client else { return }
-        // 诊断上报（约 3s 一条）：proc/black/sent 计数进 sender_status 的 diag，curl 可见
+        // 诊断上报（约 3s 一条）放在就绪检查**之前**：即使帧送到了未完成启动的实例也能在服务端 diag 留痕，
+        // proc=-2 标记"收到视频帧但本实例 processor/client 未就绪"（区分"系统没喂帧"与"帧送错了实例"）
         let nowDbg = CACurrentMediaTime() * 1000
         if nowDbg - lastDbgMs > 3000 {
             lastDbgMs = nowDbg
-            client.sendDbg(proc: processor.framesProc, black: processor.blackTotal,
-                           blackStreak: processor.blackStreak, sent: processor.framesSent,
-                           bw: processor.lastBW, bh: processor.lastBH)
+            if let p = processor {
+                client?.sendDbg(proc: p.framesProc, black: p.blackTotal,
+                                blackStreak: p.blackStreak, sent: p.framesSent,
+                                bw: p.lastBW, bh: p.lastBH)
+            } else {
+                client?.sendDbg(proc: -2, black: -1, blackStreak: -1, sent: -1, bw: -1, bh: -1)
+            }
         }
+        guard let processor = processor, let client = client else { return }
         // 节流前置检查：窗口未开直接丢弃（广播最高 60fps，先挡掉再谈压缩）
         guard processor.shouldProcess() else { return }
         if let (jpeg, w, h) = processor.process(sampleBuffer) {
