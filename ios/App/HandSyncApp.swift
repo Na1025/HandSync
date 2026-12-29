@@ -12,7 +12,7 @@ struct HandSyncApp: App {
 }
 
 /// App 启动后由 ContentView.onAppear 调用 activate()：
-/// 1) 建一个高层级 UIWindow（悬浮控制条：系统广播按钮 + 关闭发送），默认屏幕中间，可拖动；
+/// 1) 建一个高层级 UIWindow（悬浮圆钮：未广播=开始/广播中=停止），默认屏幕左边中间，可拖动；
 /// 2) 静音循环播放保活（后台音频模式），保证退到游戏里窗口仍渲染。
 /// 全程公开 API（UIWindow/AVAudioSession/AVAudioPlayer），无私有 API、无越狱、无自动点击。
 final class OverlayWindowController: NSObject {
@@ -33,11 +33,10 @@ final class OverlayWindowController: NSObject {
     private func setupWindow() {
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first else { return }
-        let size = CGSize(width: 148, height: 56)
+        let size = CGSize(width: 88, height: 104)
         let screen = scene.screen.bounds
-        // 默认屏幕正中间（避开底部 ROI 手牌区；录屏会把悬浮条采进去，靠拖动避开即可）
-        let frame = CGRect(x: (screen.width - size.width) / 2,
-                           y: (screen.height - size.height) / 2,
+        // 默认屏幕左侧中间（避开底部 ROI 手牌区；录屏会把悬浮钮采进去，可拖动避开）
+        let frame = CGRect(x: 24, y: (screen.height - size.height) / 2,
                            width: size.width, height: size.height)
         let w = UIWindow(frame: frame)
         w.windowLevel = .alert + 100
@@ -103,36 +102,51 @@ final class OverlayWindowController: NSObject {
     }
 }
 
-/// 悬浮控制条：左侧系统广播按钮（开启发送），右侧「停止」（ServerAPI 关闭发送命令）
+/// 悬浮状态（由 ContentView 的 /sender_status 轮询驱动）：
+/// broadcasting=true 表示扩展已上线（广播运行中）→ 圆钮切「停止」；false → 圆钮切「开始」。
+final class OverlayVM: ObservableObject {
+    static let shared = OverlayVM()
+    @Published var broadcasting = false
+}
+
+/// 悬浮圆钮（代替安卓悬浮球）：
+/// 未广播：白底圆 + 系统广播选择器（点它 → 弹系统窗选「手牌同步」→ 开始直播）。
+/// 广播中：红底圆「停止」→ ServerAPI /stop → 扩展发 sharing=false 并结束广播，接收端立即隐藏。
 struct OverlayPanelView: View {
+    @ObservedObject private var vm = OverlayVM.shared
     private let extBundleId = Bundle.main.bundleIdentifier.map { $0 + ".BroadcastExtension" } ?? ""
-    @State private var stopHint = ""
+    @State private var busy = false
 
     var body: some View {
-        HStack(spacing: 10) {
-            BroadcastPickerView(preferredExtension: extBundleId)
-                .frame(width: 40, height: 40)
-                .background(Color.white.opacity(0.85))
-                .clipShape(Circle())
-            Button {
-                stopHint = "…"
-                ServerAPI.stop(room: SenderConfig.fixedRoomId) { ok, msg in
-                    DispatchQueue.main.async { stopHint = ok ? "已停" : "×" }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                        stopHint = ""
+        VStack(spacing: 4) {
+            if vm.broadcasting {
+                Button {
+                    busy = true
+                    ServerAPI.stop(room: SenderConfig.fixedRoomId) { _, _ in
+                        DispatchQueue.main.async { busy = false }
+                    }
+                } label: {
+                    ZStack {
+                        Circle().fill(Color.red.opacity(0.9)).frame(width: 56, height: 56)
+                        Text(busy ? "…" : "停").font(.system(size: 20, weight: .bold))
+                            .foregroundColor(.white)
                     }
                 }
-            } label: {
-                Text(stopHint.isEmpty ? "停止" : stopHint)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 12).padding(.vertical, 9)
-                    .background(Capsule().fill(Color.red.opacity(0.8)))
+                .buttonStyle(.plain)
+            } else {
+                ZStack {
+                    Circle().fill(Color.white.opacity(0.92)).frame(width: 56, height: 56)
+                    BroadcastPickerView(preferredExtension: extBundleId)
+                        .frame(width: 44, height: 44)
+                }
             }
-            .buttonStyle(.plain)
+            Text(vm.broadcasting ? "发送中" : "开始发送")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.white)
+                .shadow(color: .black, radius: 2)
         }
         .padding(8)
-        .background(RoundedRectangle(cornerRadius: 28).fill(Color.black.opacity(0.55)))
+        .background(RoundedRectangle(cornerRadius: 30).fill(Color.black.opacity(0.5)))
     }
 }
 
