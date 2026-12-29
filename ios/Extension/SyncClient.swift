@@ -95,7 +95,7 @@ final class SyncClient: NSObject {
             guard JSONSerialization.isValidJSONObject(obj),
                   let data = try? JSONSerialization.data(withJSONObject: obj),
                   let text = String(data: data, encoding: .utf8) else { return }
-            task.send(.string(text), completionHandler: nil)
+            task.send(.string(text), completionHandler: { _ in })
         }
     }
 
