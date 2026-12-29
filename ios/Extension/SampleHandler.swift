@@ -13,6 +13,7 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var processor: FrameProcessor?
     private var config: SenderConfig?
     private var status = ExtStatus.load()
+    private var lastDbgMs: Double = 0           // 诊断上报节流（约 3s 一条）
 
     // MARK: - 生命周期
 
@@ -99,6 +100,14 @@ class SampleHandler: RPBroadcastSampleHandler {
         // 只处理视频帧；系统可能同时回调音频（.audioApp = App 音频 / .audio = 麦克风），与手牌 ROI 无关，直接忽略
         guard sampleBufferType == .video else { return }
         guard let processor = processor, let client = client else { return }
+        // 诊断上报（约 3s 一条）：proc/black/sent 计数进 sender_status 的 diag，curl 可见
+        let nowDbg = CACurrentMediaTime() * 1000
+        if nowDbg - lastDbgMs > 3000 {
+            lastDbgMs = nowDbg
+            client.sendDbg(proc: processor.framesProc, black: processor.blackTotal,
+                           blackStreak: processor.blackStreak, sent: processor.framesSent,
+                           bw: processor.lastBW, bh: processor.lastBH)
+        }
         // 节流前置检查：窗口未开直接丢弃（广播最高 60fps，先挡掉再谈压缩）
         guard processor.shouldProcess() else { return }
         if let (jpeg, w, h) = processor.process(sampleBuffer) {
