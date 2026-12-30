@@ -1,13 +1,13 @@
 import SwiftUI
-import ReplayKit
 
 /// iOS 发送端主界面（免 App Group 版）：
 /// 激活码/服务器编译进二进制；ROI 可在「ROI 校准」页框选后经服务端下发（扩展热生效）；
 /// 状态也经服务端轮询（免 App Group 无法直接回传）。发送流程：
-/// 点圆形按钮 → 系统弹窗选「手牌同步」开始广播 → 连接配对后自动 sharing=true 持续发 roi_frame；
+/// 控制中心长按「录屏」→ 选「手牌同步」开始广播 → 连接配对后自动 sharing=true 持续发 roi_frame；
 /// 「关闭发送」→ 服务端转 cmd{stop} → 扩展立即发 sharing=false 并结束广播 → 接收端隐藏。
+/// 注意：主 App 不放 RPSystemBroadcastPickerView（悬浮球时代选择器被布局切换销毁会直接中止
+/// 广播，弹「尝试开始无效的直播会话」），统一从控制中心启动。
 struct ContentView: View {
-    private let extBundleId = Bundle.main.bundleIdentifier.map { $0 + ".BroadcastExtension" } ?? ""
     @State private var status = ServerAPI.Status()
     @State private var pollTimer: Timer?
     @State private var stopHint = ""
@@ -31,39 +31,25 @@ struct ContentView: View {
                     }
                 }
 
+                // 三行全部常驻：轮询状态变化只改文本，Form 行结构零增删
+                // （行条件增删会触发整表重排，与悬浮球销毁选择器同类风险，彻底静态化）
                 Section(header: Text("发送状态")) {
                     HStack {
                         Circle().fill(statusColor).frame(width: 10, height: 10)
                         Text(statusText).font(.subheadline.weight(.medium))
                         Spacer()
-                        if status.frames > 0 {
-                            Text("已发 \(status.frames) 帧")
-                                .font(.caption).foregroundColor(.secondary)
-                        }
+                        Text("已发 \(status.frames) 帧")
+                            .font(.caption).foregroundColor(.secondary)
                     }
-                    if let age = status.lastFrameAgeMs, status.frames > 0 {
-                        Text("最近帧 \(age)ms 前 · \(status.lastSize?.first ?? 0)×\(status.lastSize?.last ?? 0)")
-                            .font(.caption2).foregroundColor(.secondary)
-                    }
-                    if !diagText.isEmpty {
-                        Text(diagText)
-                            .font(.caption2).foregroundColor(.secondary)
-                    }
+                    Text(frameAgeText).font(.caption2).foregroundColor(.secondary)
+                    Text(diagText.isEmpty ? "诊断：等待扩展上报…" : diagText)
+                        .font(.caption2).foregroundColor(.secondary)
                 }
 
                 Section(header: Text("开启发送")) {
-                    HStack(spacing: 16) {
-                        BroadcastPickerView(preferredExtension: extBundleId)
-                            .frame(width: 44, height: 44)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("点左侧圆形按钮开启").font(.headline)
-                            Text("系统弹窗选「手牌同步」→ 开始广播，配对成功即自动共享")
-                                .font(.caption).foregroundColor(.secondary)
-                        }
-                    }
-                    Text("录屏请选「手机屏幕」（选「单个 App」会黑帧）。未点开启不会发送任何画面。")
-                        .font(.caption).foregroundColor(.secondary)
-                    Text("游戏内屏幕中央有悬浮控制条（开始/停止，可拖动）。注意它会出现在录屏画面里，请拖离底部手牌 ROI 区。")
+                    Text("从控制中心长按「录屏」按钮 → 选「手牌同步」→ 开始广播，配对成功即自动共享")
+                        .font(.headline)
+                    Text("录屏请选「手机屏幕」（选「单个 App」会黑帧）。不开始广播不会发送任何画面。")
                         .font(.caption).foregroundColor(.secondary)
                 }
 
@@ -99,7 +85,6 @@ struct ContentView: View {
         }
         .navigationViewStyle(.stack)
         .onAppear {
-            OverlayWindowController.shared.activate()   // 游戏内悬浮控制条 + 后台保活
             startPolling()
         }
         .onDisappear(perform: stopPolling)
@@ -109,6 +94,13 @@ struct ContentView: View {
 
     private var isStreaming: Bool {
         status.frames > 0 && (status.lastFrameAgeMs ?? 999_999) < 10_000
+    }
+
+    private var frameAgeText: String {
+        if status.frames > 0, let age = status.lastFrameAgeMs {
+            return "最近帧 \(age)ms 前 · \(status.lastSize?.first ?? 0)×\(status.lastSize?.last ?? 0)"
+        }
+        return "最近帧 —"
     }
 
     private var statusText: String {
