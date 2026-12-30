@@ -3,14 +3,27 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-
 jobs:
   build:
     runs-on: macos-15
+    env:
+      # 锁定工具链：runner 镜像自动升级 Xcode 会导致新编译产物在旧系统(iOS 15.5)上
+      # 扩展进程启动失败（系统报"尝试开始无效的直播会话"）。固定版本保证每次出包一致。
+      DEVELOPER_DIR: /Applications/Xcode_16.2.app
     steps:
       - uses: actions/checkout@v4
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: List installed Xcodes (供版本不存在时对照调整 DEVELOPER_DIR)
+        run: ls /Applications | grep Xcode
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          xcrun swift --version
+      - name: Install XcodeGen (pinned 2.38.0)
+        run: |
+          curl -sL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.38.0/xcodegen.zip
+          unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
+          sudo cp /tmp/xcodegen/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          xcodegen --version
       - name: Generate project
         working-directory: ios
         run: xcodegen generate
