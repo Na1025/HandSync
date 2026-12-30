@@ -18,11 +18,9 @@ jobs:
         run: |
           xcodebuild -version
           xcrun swift --version
-      - name: Install XcodeGen (pinned 2.38.0)
+      - name: Install XcodeGen
         run: |
-          curl -sL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.38.0/xcodegen.zip
-          unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
-          sudo cp /tmp/xcodegen/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          brew install xcodegen
           xcodegen --version
       - name: Generate project
         working-directory: ios
