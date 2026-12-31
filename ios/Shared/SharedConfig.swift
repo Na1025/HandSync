@@ -16,10 +16,12 @@ struct SenderConfig: Codable, Equatable {
     var intervalMs: Int         // 最小发送周期（画面变化即发，最快不超过该周期）
     var stableMs: Int           // 稳定确认：画面安静 ≥ 该值立即发送（200~350ms，与 Android ROI_STABLE_MS 对齐）
     var trim: String            // 裁剪模式："row"=横条只裁左右（麻将/跑得快）；"rect"=四边去背景（十三张/扇形/多排）
+    var diagMode: String = "full"   // 远程诊断模式（随覆盖配置持久化：广播一开始即按目标模式跑，无过渡期污染）
 
     init(serverUrl: String, roomId: String, roiLeft: Double, roiTop: Double,
          roiRight: Double, roiBottom: Double, maxWidth: Int, quality: Int,
-         intervalMs: Int, stableMs: Int = 250, trim: String = "row") {
+         intervalMs: Int, stableMs: Int = 250, trim: String = "row",
+         diagMode: String = "full") {
         self.serverUrl = serverUrl
         self.roomId = roomId
         self.roiLeft = roiLeft
@@ -31,13 +33,14 @@ struct SenderConfig: Codable, Equatable {
         self.intervalMs = intervalMs
         self.stableMs = stableMs
         self.trim = trim == "rect" ? "rect" : "row"
+        self.diagMode = SenderConfig.validMode(diagMode)
     }
 
     var isRectTrim: Bool { trim == "rect" }
 
     private enum CodingKeys: String, CodingKey {
         case serverUrl, roomId, roiLeft, roiTop, roiRight, roiBottom
-        case maxWidth, quality, intervalMs, stableMs, trim
+        case maxWidth, quality, intervalMs, stableMs, trim, diagMode
     }
 
     /// 旧版本配置 JSON 缺 stableMs/trim 时补默认值，避免整份解码失败丢配置
@@ -54,6 +57,7 @@ struct SenderConfig: Codable, Equatable {
         intervalMs = try c.decodeIfPresent(Int.self, forKey: .intervalMs) ?? 200
         stableMs = try c.decodeIfPresent(Int.self, forKey: .stableMs) ?? 250
         trim = (try c.decodeIfPresent(String.self, forKey: .trim)) == "rect" ? "rect" : "row"
+        diagMode = SenderConfig.validMode(try c.decodeIfPresent(String.self, forKey: .diagMode) ?? "full")
     }
 
     /// 免 App Group 方案：激活码编译进二进制（换码改这一行重新出包即可）
@@ -101,6 +105,14 @@ struct SenderConfig: Codable, Equatable {
         sharedDefaults()?.removeObject(forKey: overrideKey)
     }
 
+    /// 远程诊断模式白名单（分段通电定位）：非法值一律回落 full=正常全流程
+    static func validMode(_ m: String) -> String {
+        switch m {
+        case "idle", "render", "yuv", "encode", "send", "bigsend", "full": return m
+        default: return "full"
+        }
+    }
+
     /// 由服务端下发的 cfg 消息构造配置（roomId/serverUrl 沿用编译期常量，防篡改）
     static func fromServerCfg(_ obj: [String: Any]) -> SenderConfig? {
         func d(_ key: String, _ dflt: Double) -> Double { obj[key] as? Double ?? (obj[key] as? Int).flatMap(Double.init) ?? dflt }
@@ -112,7 +124,8 @@ struct SenderConfig: Codable, Equatable {
             roiRight: d("roiRight", 0.998), roiBottom: d("roiBottom", 1.00),
             maxWidth: i("maxWidth", 1280), quality: i("quality", 75),
             intervalMs: i("intervalMs", 200), stableMs: i("stableMs", 250),
-            trim: obj["trim"] as? String ?? "row"
+            trim: obj["trim"] as? String ?? "row",
+            diagMode: obj["mode"] as? String ?? "full"
         )
         return c.roiValid ? c : nil
     }
