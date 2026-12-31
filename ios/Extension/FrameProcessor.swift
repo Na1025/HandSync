@@ -14,7 +14,10 @@ import QuartzCore
 /// 所有发送受 intervalMs 节流（变化即发，最快 intervalMs 一帧）。
 final class FrameProcessor {
     private var config: SenderConfig
-    private let ciContext: CIContext
+    /// CIContext 延迟创建（分段通电诊断结论）：软渲染上下文/渲染本身在广播扩展进程里必触发系统杀扩展
+    /// （A 包零 CoreImage 真实触达=永远稳定；所有真实渲染的包必死）。默认路径（full/yuv）直读像素，
+    /// 全程零 CoreImage；只有显式推 mode=render 复测时才首次创建。
+    private lazy var ciContext: CIContext = CIContext(options: [.workingColorSpace: NSNull(), .useSoftwareRenderer: true])
     private let lock = NSLock()                 // 保护 config 与 isBusy（cfg 热更新与采集线程并发）
 
     private var lastSendMs: Double = 0          // 最近一次发送时间（单调时钟 ms）
@@ -44,11 +47,8 @@ final class FrameProcessor {
 
     init(config: SenderConfig) {
         self.config = config
-        // 关键修复：广播扩展进程不可靠支持 GPU（Metal），真实像素渲染一执行 GPU 管线就触发系统杀扩展
-        // （iOS 15 弹「尝试开始无效的直播会话」）。A 包因裁剪坐标 bug render 被短路成零填充、从未真正
-        // 执行 GPU 管线，故"零帧稳定"造成了"render 安全"的误判。改用 CPU 软件渲染后整条流水线零 GPU
-        // （JPEG/CGContext/缩略图本就是纯 CPU），≤640 宽 ROI 的软件渲染在 4fps 下 CPU 开销可忽略。
-        self.ciContext = CIContext(options: [.workingColorSpace: NSNull(), .useSoftwareRenderer: true])
+        // 注意：这里不创建 CIContext（lazy 属性，默认路径永不触达）——
+        // 分段通电证实广播扩展进程里 CoreImage 渲染必触发系统杀扩展，启动期必须零 CoreImage
     }
 
     private func nowMs() -> Double { CACurrentMediaTime() * 1000 }
@@ -64,13 +64,11 @@ final class FrameProcessor {
         blackStreak = 0
     }
 
-    // ---- ReplayKit 回调线程入口：只做统计 + ROI 渲染成小缓冲（A 包同款成本，≤15ms）----
-    /// 弹窗根因：广播扩展独立进程的内存上限（jetsam，约几十 MB）远低于主 App。旧版真正发帧时
-    /// 在回调线程全屏深拷贝（1080p≈10MB）并排队整条流水线，几秒内内存逼近上限 → 扩展被系统强杀
-    /// → iOS 15 弹「尝试开始无效的直播会话」。A 包 render 全零被黑帧检测提前拦下，从未进入重路径
-    /// （render 本身跑在回调线程且长期稳定，故回调线程 render 是安全成本）。
-    /// 现方案：直接在回调线程把 ROI 区渲染进小缓冲（系统 pixelBuffer 只在本线程使用、不持有、
-    /// 不做全屏拷贝）；isBusy 限 1 帧在途；黑帧/稳定确认/裁剪/JPEG 全部在 workQueue 异步执行。
+    // ---- ReplayKit 回调线程入口：统计 + ROI 像素直读成小缓冲 ----
+    /// 根因（分段通电证实）：广播扩展进程里 CoreImage 渲染（含 useSoftwareRenderer 软渲染）必触发
+    /// 系统终止广播（弹「尝试开始无效的直播会话」）。A 包因裁剪坐标 bug 渲染输出全零、从未真实触达
+    /// CoreImage 光栅化，故永远稳定。默认路径改为直读 CVPixelBuffer 内存（BT.601 转换，纯 CPU），
+    /// 启动期与运行期全程零 CoreImage；isBusy 限 1 帧在途，检测/裁剪/JPEG 在 workQueue 异步执行。
     func accept(_ sampleBuffer: CMSampleBuffer) {
         lastProcMs = nowMs()     // 采集节流（shouldProcess 100ms tick）；发送节流在流水线内
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -119,31 +117,37 @@ final class FrameProcessor {
             return
         }
 
-        // 裁 ROI 并渲染成 RGBA8 小缓冲（CIImage 接管所有像素格式/色彩空间的差异）。
-        // 关键：先平移到原点再裁剪——cropped(to:) 保留原坐标偏移，若直接以 (0,0) bounds 渲染
-        // 会与图像区域不重叠，得到全零像素（被黑帧检测拦截 → frames 永远 0）。
-        // 诊断版：渲染时直接缩到 ≤640 宽（单帧缓冲 ≈200KB），CPU 端大缓冲彻底消失，
-        // 把"扩展资源压力（内存/CPU/GPU）"假设推到极限来验证。
-        let scale = min(1.0, 640.0 / Double(roiW))
-        let outW = max(1, Int((Double(roiW) * scale).rounded()))
-        let outH = max(1, Int((Double(roiH) * scale).rounded()))
-        let ci = CIImage(cvPixelBuffer: pixelBuffer)
-            .transformed(by: CGAffineTransform(translationX: -CGFloat(x0), y: -CGFloat(y0)))
-            .cropped(to: CGRect(x: 0, y: 0, width: CGFloat(roiW), height: CGFloat(roiH)))
-            .transformed(by: CGAffineTransform(scaleX: CGFloat(scale), y: CGFloat(scale)))
-        var rgba = [UInt8](repeating: 0, count: outW * outH * 4)
-        ciContext.render(ci, toBitmap: &rgba, rowBytes: outW * 4,
-                         bounds: CGRect(x: 0, y: 0, width: CGFloat(outW), height: CGFloat(outH)),
-                         format: .RGBA8, colorSpace: nil)
-        lastStage = 1
-        onStage?()   // 探针：render 已完成（若死于 render 内部，diag.stage 停在 0）
-        if c.diagMode == "render" { return }   // 诊断：只测 CIContext 渲染本身，不进下游
+        if c.diagMode == "render" {
+            // 仅诊断复测：CIContext 渲染已被证实是死亡元凶（A 包零真实触达=永远稳定；所有真实
+            // 渲染的包必死，启动即渲染则首帧即死）。ciContext 为 lazy：只有此分支首次触达才创建，
+            // 默认路径启动期零 CoreImage。
+            // 关键：先平移到原点再裁剪——cropped(to:) 保留原坐标偏移，若直接以 (0,0) bounds 渲染
+            // 会与图像区域不重叠，得到全零像素（被黑帧检测拦截 → frames 永远 0）。
+            let scale = min(1.0, 640.0 / Double(roiW))
+            let outW = max(1, Int((Double(roiW) * scale).rounded()))
+            let outH = max(1, Int((Double(roiH) * scale).rounded()))
+            let ci = CIImage(cvPixelBuffer: pixelBuffer)
+                .transformed(by: CGAffineTransform(translationX: -CGFloat(x0), y: -CGFloat(y0)))
+                .cropped(to: CGRect(x: 0, y: 0, width: CGFloat(roiW), height: CGFloat(roiH)))
+                .transformed(by: CGAffineTransform(scaleX: CGFloat(scale), y: CGFloat(scale)))
+            var rgba = [UInt8](repeating: 0, count: outW * outH * 4)
+            ciContext.render(ci, toBitmap: &rgba, rowBytes: outW * 4,
+                             bounds: CGRect(x: 0, y: 0, width: CGFloat(outW), height: CGFloat(outH)),
+                             format: .RGBA8, colorSpace: nil)
+            lastStage = 1
+            onStage?()   // 探针：render 已完成（若死于 render 内部，diag.stage 停在 0）
+            return
+        }
 
+        // full/yuv（正式默认路径）：绕过 CoreImage，直接读像素转 RGBA 后进完整下游
+        // （检测/稳定确认/裁剪/JPEG/发送，全部纯 CPU，与稳定包的下游完全一致）
+        guard let yuv = renderDirect(pixelBuffer: pixelBuffer, x0: x0, y0: y0, roiW: roiW, roiH: roiH)
+        else { return }
         let now0 = nowMs()
         lock.lock(); isBusy = true; lock.unlock()
-        workQueue.async { [weak self, rgba] in
+        workQueue.async { [weak self, yuv] in
             guard let self = self else { return }
-            self.processFrame(rgba: rgba, roiW: outW, roiH: outH, now0: now0, cfg: c)
+            self.processFrame(rgba: yuv.rgba, roiW: yuv.w, roiH: yuv.h, now0: now0, cfg: c)
             self.markFree()
         }
     }
