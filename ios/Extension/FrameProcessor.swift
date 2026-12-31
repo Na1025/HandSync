@@ -33,7 +33,7 @@ final class FrameProcessor {
     /// 压缩编码专用串行队列 + 在途任务：ReplayKit 回调线程只做像素快拷贝，重活全部在此异步执行；
     /// 上一帧未处理完就丢弃新帧（实时流旧帧无价值），防止处理积压。
     private let workQueue = DispatchQueue(label: "handsync.frame", qos: .userInteractive)
-    private var workItem: DispatchWorkItem?
+    private var workItem: FrameTask?
     /// 一帧压缩完成后在 workQueue 线程回调（JPEG 已就绪）：SampleHandler 用它发送 roi_frame
     var onSend: ((Data, Int, Int) -> Void)?
 
@@ -68,16 +68,17 @@ final class FrameProcessor {
         lastBW = CVPixelBufferGetWidth(pixelBuffer)
         lastBH = CVPixelBufferGetHeight(pixelBuffer)
         guard let copied = Self.deepCopy(pixelBuffer) else { return }
-        // 上一帧还在编码中：丢弃本帧（实时流旧帧无价值，防积压）
+        // 上一帧还在编码中：丢弃本帧（实时流旧帧无价值，防积压）。
+        // 取消标记用 FrameTask 令牌（DispatchWorkItem 的 block 无法自引用捕获自身，编译不过）
         workItem?.cancel()
-        let item = DispatchWorkItem { [weak self, weak item] in
-            guard let self = self, item?.isCancelled != true else { return }
+        let task = FrameTask()
+        workItem = task
+        workQueue.async { [weak self, task] in
+            guard let self = self, !task.isCancelled else { return }
             if let (jpeg, w, h) = self.processCopied(copied) {
                 self.onSend?(jpeg, w, h)
             }
         }
-        workItem = item
-        workQueue.async(item: item)
     }
 
     /// 深拷贝像素缓冲（逐平面/逐行拷贝，兼容 BGRA 与 YUV 双平面，不要求两端布局一致）
@@ -274,5 +275,19 @@ final class FrameProcessor {
         CGImageDestinationAddImage(dest, image, opts as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return out as Data
+    }
+}
+
+/// 帧任务取消令牌：accept 线程 cancel()、workQueue 线程检查 isCancelled（NSLock 保护跨线程可见性）。
+/// 不用 DispatchWorkItem 的原因：它的 block 无法捕获自身引用做"执行前取消"检查。
+private final class FrameTask {
+    private let lock = NSLock()
+    private var cancelled = false
+    func cancel() {
+        lock.lock(); cancelled = true; lock.unlock()
+    }
+    var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
     }
 }
