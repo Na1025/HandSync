@@ -38,6 +38,9 @@ final class FrameProcessor {
     private var isBusy = false                  // 上一帧还在 workQueue 处理中（lock 保护）
     /// 一帧压缩完成后在 workQueue 线程回调（JPEG 已就绪）：SampleHandler 用它发送 roi_frame
     var onSend: ((Data, Int, Int) -> Void)?
+    /// 阶段探针（诊断）：render 完成/编码完成/已派发送三个瞬间各回调一次，SampleHandler 立即上报 dbg。
+    /// 死亡多发生在头几帧内，3s 心跳粒度不够指认环节；探针消息几十字节，4fps 下流量可忽略。
+    var onStage: (() -> Void)?
 
     init(config: SenderConfig) {
         self.config = config
@@ -79,6 +82,8 @@ final class FrameProcessor {
         if isBusy { lock.unlock(); return }
         let c = config
         lock.unlock()
+        // 诊断模式 idle：只计数不进流水线（基线——若 idle 也死，元凶在采集/系统层而非处理流水线）
+        if c.diagMode == "idle" { return }
 
         let bw = CVPixelBufferGetWidth(pixelBuffer)
         let bh = CVPixelBufferGetHeight(pixelBuffer)
@@ -92,6 +97,27 @@ final class FrameProcessor {
         // 病态 ROI 防御（校准误框全屏/服务端下发异常值）：ROI 源区超 400 万像素直接拒帧
         guard roiW >= 16, roiH >= 8, roiW * roiH <= 4_000_000 else { return }
         lastStage = 0
+
+        // ---- 远程分段通电诊断分流（mode 由服务端 cfg 热下发，切模式无需重装广播）----
+        if c.diagMode == "send" || c.diagMode == "bigsend" {
+            // 不渲染不编码：周期发预制假 JPEG，走真实 onSend→sendRoiFrame 发送路径
+            sendFakeFrame(big: c.diagMode == "bigsend")
+            return
+        }
+        if c.diagMode == "yuv" {
+            // 完全绕过 CIContext：直接读像素转 RGBA 后进完整下游（检测/裁剪/编码/发送）。
+            // render 元凶情形的预置修复候选；若 yuv 活而 full 死，即坐实 CIContext。
+            guard let yuv = renderDirect(pixelBuffer: pixelBuffer, x0: x0, y0: y0, roiW: roiW, roiH: roiH)
+            else { return }
+            let now0 = nowMs()
+            lock.lock(); isBusy = true; lock.unlock()
+            workQueue.async { [weak self, yuv] in
+                guard let self = self else { return }
+                self.processFrame(rgba: yuv.rgba, roiW: yuv.w, roiH: yuv.h, now0: now0, cfg: c)
+                self.markFree()
+            }
+            return
+        }
 
         // 裁 ROI 并渲染成 RGBA8 小缓冲（CIImage 接管所有像素格式/色彩空间的差异）。
         // 关键：先平移到原点再裁剪——cropped(to:) 保留原坐标偏移，若直接以 (0,0) bounds 渲染
@@ -110,6 +136,8 @@ final class FrameProcessor {
                          bounds: CGRect(x: 0, y: 0, width: CGFloat(outW), height: CGFloat(outH)),
                          format: .RGBA8, colorSpace: nil)
         lastStage = 1
+        onStage?()   // 探针：render 已完成（若死于 render 内部，diag.stage 停在 0）
+        if c.diagMode == "render" { return }   // 诊断：只测 CIContext 渲染本身，不进下游
 
         let now0 = nowMs()
         lock.lock(); isBusy = true; lock.unlock()
@@ -187,6 +215,8 @@ final class FrameProcessor {
             guard let src = rgbaCGImage(rgba, width: roiW, height: roiH, x: cropL, y: cropT, w: cropW, h: cropH),
                   let jpeg = encodeJPEG(src, dstW: dstW, dstH: dstH, quality: c.quality) else { return }
             lastStage = 2   // JPEG 编码成功（若死于编码环节，diag.stage 停在 1）
+            onStage?()      // 探针：编码已完成（若死于编码内部，diag.stage 停在 1）
+            if c.diagMode == "encode" { return }   // 诊断：只测编码路径（含检测/裁剪），不派发送
 
             // 与 Android 一致：完全相同且 <2s → 跳过不重发；≥2s → 心跳重发（对端晚进房间/重连拿首帧）
             let now = nowMs()
@@ -199,6 +229,7 @@ final class FrameProcessor {
             framesSent += 1
             bytesTotal += jpeg.count
             lastStage = 3   // 已派发送（若死于发送环节，diag.stage 停在 2）
+            onStage?()      // 探针：已派发送（若死在其后的 WS 发送窗口，diag.stage=3）
             onSend?(jpeg, dstW, dstH)
         }
     }
@@ -269,5 +300,120 @@ final class FrameProcessor {
         CGImageDestinationAddImage(dest, image, opts as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return out as Data
+    }
+
+    // ==== 远程分段通电诊断（mode 由服务端 cfg 热下发；full=正常全流程，不受以下代码影响）====
+    // 判读表：idle 死=采集/系统层；render 死=CIContext；encode 死=检测/裁剪/编码；
+    // send 死=任意 WS 消息；send 活+bigsend 死=大消息；yuv 活+full 死=坐实 CIContext，yuv 即修复。
+
+    /// send/bigsend 模式：每 2s 发一张预制假 JPEG（真实 onSend→sendRoiFrame 路径，其余全跳过）
+    private var fakeSmall: Data?
+    private var fakeBig: Data?
+    private var lastFakeMs: Double = 0
+
+    private func sendFakeFrame(big: Bool) {
+        let now = nowMs()
+        guard now - lastFakeMs >= 2000 else { return }
+        lastFakeMs = now
+        if big, fakeBig == nil { fakeBig = makeFakeJpeg(width: 640, height: 640, targetKB: 170) }
+        if !big, fakeSmall == nil { fakeSmall = makeFakeJpeg(width: 64, height: 64, targetKB: 3) }
+        guard let jpeg = big ? fakeBig : fakeSmall else { return }
+        framesSent += 1
+        lastStage = 3   // 已派发送（与正常模式语义一致，diag 可见）
+        onStage?()
+        onSend?(jpeg, big ? 640 : 64, big ? 640 : 64)
+    }
+
+    /// 生成体量逼近目标 KB 的 JPEG（伪噪声无真实内容；按设备编码器实际输出自适应尺寸/质量）
+    private func makeFakeJpeg(width: Int, height: Int, targetKB: Int) -> Data? {
+        var w = width, h = height
+        var q: Double = 80
+        var best: Data?
+        for _ in 0..<6 {
+            var px = [UInt8](repeating: 0, count: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let v = UInt8(truncatingIfNeeded: ((x &* 7919) &+ (y &* 104729)) >> 5)
+                    let off = (y * w + x) * 4
+                    px[off] = v; px[off + 1] = v; px[off + 2] = v; px[off + 3] = 255
+                }
+            }
+            guard let img = rgbaCGImage(px, width: w, height: h, x: 0, y: 0, w: w, h: h),
+                  let jpeg = jpegData(img, quality: q) else { return best }
+            best = jpeg
+            let hi = (targetKB + targetKB / 4) * 1024
+            let lo = (targetKB * 3 / 4) * 1024
+            if jpeg.count >= lo && jpeg.count <= hi { return jpeg }
+            if jpeg.count > hi {
+                if q > 40 { q -= 15 } else { w = max(64, w * 3 / 4); h = max(64, h * 3 / 4) }
+            } else {
+                w = min(1280, w * 3 / 2); h = min(1280, h * 3 / 2)
+            }
+        }
+        return best
+    }
+
+    /// yuv 模式：完全绕过 CIContext，直接读 CVPixelBuffer 内存做 YUV→RGBA（BT.601 video-range）。
+    /// 支持 420v/420f 双平面（plane0=Y、plane1=交错 CbCr）与 32BGRA；最近邻采样缩到 ≤640 宽，
+    /// 输出规模与 render 模式一致（成本可比）。只在采集回调线程即读即释放，不跨线程持有系统缓冲。
+    private func renderDirect(pixelBuffer: CVPixelBuffer, x0: Int, y0: Int, roiW: Int, roiH: Int)
+        -> (rgba: [UInt8], w: Int, h: Int)? {
+        let scale = min(1.0, 640.0 / Double(roiW))
+        let outW = max(1, Int((Double(roiW) * scale).rounded()))
+        let outH = max(1, Int((Double(roiH) * scale).rounded()))
+        let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        let maxSy = y0 + roiH - 1
+        let maxSx = x0 + roiW - 1
+        var rgba = [UInt8](repeating: 0, count: outW * outH * 4)
+        if fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+            guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0),
+                  let cBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1) else { return nil }
+            let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            let cStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+            let chromaH = max(0, CVPixelBufferGetHeightOfPlane(pixelBuffer, 1) - 1)
+            let chromaW = max(0, CVPixelBufferGetWidthOfPlane(pixelBuffer, 1) - 1)
+            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            let cPtr = cBase.assumingMemoryBound(to: UInt8.self)
+            for oy in 0..<outH {
+                let sy = min(y0 + Int((Double(oy) / scale).rounded()), maxSy)
+                let cy = min(sy / 2, chromaH)
+                for ox in 0..<outW {
+                    let sx = min(x0 + Int((Double(ox) / scale).rounded()), maxSx)
+                    let ci = min(sx / 2, chromaW)
+                    let yy = (Int(yPtr[sy * yStride + sx]) - 16) * 1192 / 1000
+                    let co = cy * cStride + ci * 2
+                    let cb = Int(cPtr[co]) - 128
+                    let cr = Int(cPtr[co + 1]) - 128
+                    let o = (oy * outW + ox) * 4
+                    rgba[o] = UInt8(max(0, min(255, yy + 1596 * cr / 1000)))
+                    rgba[o + 1] = UInt8(max(0, min(255, yy - 391 * cb / 1000 - 813 * cr / 1000)))
+                    rgba[o + 2] = UInt8(max(0, min(255, yy + 2018 * cb / 1000)))
+                    rgba[o + 3] = 255
+                }
+            }
+            return (rgba, outW, outH)
+        }
+        if fmt == kCVPixelFormatType_32BGRA {
+            guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+            let stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            for oy in 0..<outH {
+                let sy = min(y0 + Int((Double(oy) / scale).rounded()), maxSy)
+                for ox in 0..<outW {
+                    let sx = min(x0 + Int((Double(ox) / scale).rounded()), maxSx)
+                    let s = sy * stride + sx * 4
+                    let o = (oy * outW + ox) * 4
+                    rgba[o] = ptr[s + 2]        // BGRA 字节序 → RGBA
+                    rgba[o + 1] = ptr[s + 1]
+                    rgba[o + 2] = ptr[s]
+                    rgba[o + 3] = 255
+                }
+            }
+            return (rgba, outW, outH)
+        }
+        return nil
     }
 }
