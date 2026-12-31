@@ -27,6 +27,7 @@ final class FrameProcessor {
     private(set) var framesProc = 0            // 诊断：进入 process 的视频帧总数
     private(set) var blackTotal = 0            // 诊断：被黑帧检测拦截的帧总数
     private(set) var lastBW = 0, lastBH = 0    // 诊断：最近一帧的视频分辨率
+    private(set) var lastStage = 0              // 诊断：发帧流水线阶段（0 收帧 / 1 render 完成 / 2 编码完成 / 3 已派发送）
     private var lastChangeMs: Double = 0        // 最近一次画面变化时间；0=尚未见过变化（首帧直接按稳定发送）
     private var dirtySinceMs: Double = 0        // 本轮持续变化的起点；>0 表示处于提牌/拖动等连续变化中
     private var lastThumb: [UInt8]?             // 上一帧缩略图（变化检测用）
@@ -84,26 +85,33 @@ final class FrameProcessor {
         let y0 = max(0, min(bh - 1, Int((c.roiTop * Double(bh)).rounded())))
         let y1 = max(y0 + 1, min(bh, Int((c.roiBottom * Double(bh)).rounded())))
         let roiW = x1 - x0, roiH = y1 - y0
-        // 病态 ROI 防御（校准误框全屏/服务端下发异常值）：单帧缓冲超 16MB 直接拒帧，
-        // 扩展内存上限极低，绝不允许被一帧配置打爆
+        // 病态 ROI 防御（校准误框全屏/服务端下发异常值）：ROI 源区超 400 万像素直接拒帧
         guard roiW >= 16, roiH >= 8, roiW * roiH <= 4_000_000 else { return }
+        lastStage = 0
 
         // 裁 ROI 并渲染成 RGBA8 小缓冲（CIImage 接管所有像素格式/色彩空间的差异）。
         // 关键：先平移到原点再裁剪——cropped(to:) 保留原坐标偏移，若直接以 (0,0) bounds 渲染
         // 会与图像区域不重叠，得到全零像素（被黑帧检测拦截 → frames 永远 0）。
+        // 诊断版：渲染时直接缩到 ≤640 宽（单帧缓冲 ≈200KB），CPU 端大缓冲彻底消失，
+        // 把"扩展资源压力（内存/CPU/GPU）"假设推到极限来验证。
+        let scale = min(1.0, 640.0 / Double(roiW))
+        let outW = max(1, Int((Double(roiW) * scale).rounded()))
+        let outH = max(1, Int((Double(roiH) * scale).rounded()))
         let ci = CIImage(cvPixelBuffer: pixelBuffer)
             .transformed(by: CGAffineTransform(translationX: -CGFloat(x0), y: -CGFloat(y0)))
             .cropped(to: CGRect(x: 0, y: 0, width: CGFloat(roiW), height: CGFloat(roiH)))
-        var rgba = [UInt8](repeating: 0, count: roiW * roiH * 4)
-        ciContext.render(ci, toBitmap: &rgba, rowBytes: roiW * 4,
-                         bounds: CGRect(x: 0, y: 0, width: CGFloat(roiW), height: CGFloat(roiH)),
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(scale), y: CGFloat(scale)))
+        var rgba = [UInt8](repeating: 0, count: outW * outH * 4)
+        ciContext.render(ci, toBitmap: &rgba, rowBytes: outW * 4,
+                         bounds: CGRect(x: 0, y: 0, width: CGFloat(outW), height: CGFloat(outH)),
                          format: .RGBA8, colorSpace: nil)
+        lastStage = 1
 
         let now0 = nowMs()
         lock.lock(); isBusy = true; lock.unlock()
         workQueue.async { [weak self, rgba] in
             guard let self = self else { return }
-            self.processFrame(rgba: rgba, roiW: roiW, roiH: roiH, now0: now0, cfg: c)
+            self.processFrame(rgba: rgba, roiW: outW, roiH: outH, now0: now0, cfg: c)
             self.markFree()
         }
     }
@@ -174,6 +182,7 @@ final class FrameProcessor {
             // 裁剪子区 → CGImage → 缩放绘制 → JPEG
             guard let src = rgbaCGImage(rgba, width: roiW, height: roiH, x: cropL, y: cropT, w: cropW, h: cropH),
                   let jpeg = encodeJPEG(src, dstW: dstW, dstH: dstH, quality: c.quality) else { return }
+            lastStage = 2   // JPEG 编码成功（若死于编码环节，diag.stage 停在 1）
 
             // 与 Android 一致：完全相同且 <2s → 跳过不重发；≥2s → 心跳重发（对端晚进房间/重连拿首帧）
             let now = nowMs()
@@ -185,14 +194,15 @@ final class FrameProcessor {
             if dirtySinceMs > 0 { dirtySinceMs = now }   // 兜底帧已发：重置连续变化计时，700ms 后可再兜底
             framesSent += 1
             bytesTotal += jpeg.count
+            lastStage = 3   // 已派发送（若死于发送环节，diag.stage 停在 2）
             onSend?(jpeg, dstW, dstH)
         }
     }
 
-    /// 采集节流检查：处理节奏上限 10fps（100ms），静止画面不会以 60fps 全速跑压缩；
-    /// 发送节流（intervalMs）在 process 内做。等价 Android：tick 100ms + 发送最快 intervalMs。
+    /// 采集节流检查：诊断版处理节奏上限 4fps（250ms），把重活频率压到最低验证资源假设；
+    /// 发送节流（intervalMs）在 process 内做。
     func shouldProcess() -> Bool {
-        nowMs() - lastProcMs >= 100
+        nowMs() - lastProcMs >= 250
     }
 
     // ---- 源 CGImage：从 RGBA8 大图里取 [x, x+w) × [y, y+h) 子区（行内连续，行间引用原 buffer 步长） ----
