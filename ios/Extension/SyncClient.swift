@@ -86,14 +86,14 @@ final class SyncClient: NSObject {
 
     /// 诊断上报（约 3s 一条）：服务端存进 sender_status 的 diag，curl 可见，用于无 Mac 调试扩展链路。
     /// proc>=0 为真实计数（来自视频帧回调）；proc<0 为基线哨兵：-3=join 确认后的启动基线，-1=心跳存活基线，-2=收到帧但实例未就绪（SampleHandler 上报）。
-    func sendDbg(proc: Int, black: Int, blackStreak: Int, sent: Int, bw: Int, bh: Int) {
+    func sendDbg(proc: Int, black: Int, blackStreak: Int, sent: Int, bw: Int, bh: Int, stage: Int = -1) {
         queue.async { [weak self] in
             guard let self = self, let task = self.task else { return }
             if proc >= 0 { self.lastRealDbgMs = CACurrentMediaTime() * 1000 }
             let obj: [String: Any] = [
                 "type": "dbg", "senderId": self.senderId,
                 "proc": proc, "black": black, "blackStreak": blackStreak,
-                "sent": sent, "bw": bw, "bh": bh,
+                "sent": sent, "bw": bw, "bh": bh, "stage": stage,
                 "ts": Int64(Date().timeIntervalSince1970 * 1000),
             ]
             guard JSONSerialization.isValidJSONObject(obj),
