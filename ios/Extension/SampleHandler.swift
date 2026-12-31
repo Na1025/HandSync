@@ -53,7 +53,12 @@ class SampleHandler: RPBroadcastSampleHandler {
         }
         self.client = client
         client.connect(serverUrl: cfg.serverUrl, room: roomId)
-        processor = FrameProcessor(config: cfg)
+        let proc = FrameProcessor(config: cfg)
+        // 压缩完成回调（workQueue 线程）：SendRoiFrame 内部自带串行队列，线程安全
+        proc.onSend = { [weak self] jpeg, w, h in
+            self?.client?.sendRoiFrame(jpeg: jpeg, width: w, height: h, sharing: true)
+        }
+        processor = proc
     }
 
     /// 服务端下发的控制消息：cfg=ROI 校准（热生效）；cmd{action:"stop"}=主 App「关闭发送」
@@ -112,28 +117,13 @@ class SampleHandler: RPBroadcastSampleHandler {
                 client?.sendDbg(proc: -2, black: -1, blackStreak: -1, sent: -1, bw: -1, bh: -1)
             }
         }
-        guard let processor = processor, let client = client else { return }
+        guard let processor = processor else { return }
         // 节流前置检查：窗口未开直接丢弃（广播最高 60fps，先挡掉再谈压缩）
         guard processor.shouldProcess() else { return }
-        if let (jpeg, w, h) = processor.process(sampleBuffer) {
-            client.sendRoiFrame(jpeg: jpeg, width: w, height: h, sharing: true)
-            let s = ExtStatus(phase: .live, detail: "直传中 · 已配对", peerCount: max(status.peerCount, 1),
-                              framesSent: processor.framesSent, bytesTotal: processor.bytesTotal,
-                              blackStreak: processor.blackStreak,
-                              lastSendAt: Date().timeIntervalSince1970 * 1000, updatedAt: 0)
-            // 状态写盘限频：有帧就随帧更新（本身 ≤5fps），黑帧/断线由其它路径更新
-            if s.phase != status.phase || s.framesSent - status.framesSent >= 5 ||
-                Date().timeIntervalSince1970 * 1000 - status.updatedAt > 2000 {
-                status = s
-                ExtStatus.save(s)
-            }
-            if processor.blackStreak == 10 {
-                setStatus(.error, detail: "录屏画面全黑：游戏禁止录屏，或选择了“单个 App”。请停止广播后重选“手机屏幕”", peers: status.peerCount)
-            }
-        } else if processor.blackStreak > 0 && processor.blackStreak % 5 == 0 {
-            status.blackStreak = processor.blackStreak
-            ExtStatus.save(status)
-        }
+        // 回调线程只做像素深拷贝立即返回（<3ms）；压缩/JPEG 在扩展自有串行队列异步执行，
+        // 上一帧未处理完则丢弃新帧。旧版在此线程同步跑完整流水线，回调阻塞导致系统样本队列
+        // 几秒内堆积 → 系统判「无法实时处理」终止广播（弹「尝试开始无效的直播会话」）。
+        processor.accept(sampleBuffer)
     }
 
     // MARK: - 状态
