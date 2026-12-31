@@ -30,6 +30,12 @@ final class FrameProcessor {
     private var lastChangeMs: Double = 0        // 最近一次画面变化时间；0=尚未见过变化（首帧直接按稳定发送）
     private var dirtySinceMs: Double = 0        // 本轮持续变化的起点；>0 表示处于提牌/拖动等连续变化中
     private var lastThumb: [UInt8]?             // 上一帧缩略图（变化检测用）
+    /// 压缩编码专用串行队列 + 在途任务：ReplayKit 回调线程只做像素快拷贝，重活全部在此异步执行；
+    /// 上一帧未处理完就丢弃新帧（实时流旧帧无价值），防止处理积压。
+    private let workQueue = DispatchQueue(label: "handsync.frame", qos: .userInteractive)
+    private var workItem: DispatchWorkItem?
+    /// 一帧压缩完成后在 workQueue 线程回调（JPEG 已就绪）：SampleHandler 用它发送 roi_frame
+    var onSend: ((Data, Int, Int) -> Void)?
 
     init(config: SenderConfig) {
         self.config = config
@@ -49,17 +55,66 @@ final class FrameProcessor {
         blackStreak = 0
     }
 
-    /// 处理一帧视频；返回 (jpeg, w, h) 表示需要发送（sharing=true），nil 表示本帧跳过。
-    func process(_ sampleBuffer: CMSampleBuffer) -> (Data, Int, Int)? {
+    // ---- ReplayKit 回调线程入口：只做统计与像素深拷贝（<3ms），压缩编码派发到 workQueue ----
+    /// ReplayKit 会监控样本消费速度：processSampleBuffer 若被压缩编码阻塞（旧版整条流水线
+    /// 在回调线程同步跑，render+统计+JPEG 降级循环最坏 >200ms/帧），系统样本队列几秒内堆积，
+    /// 系统即判定扩展无法实时处理而终止广播——iOS 15 弹「尝试开始无效的直播会话」。
+    /// （A 包旧裁剪逻辑 render 出全零后被 isBlack 提前拦下，从未进入重路径，故侥幸稳定。）
+    /// 深拷贝出的 CVPixelBuffer 是独立内存，可安全跨线程使用（系统像素缓冲池禁止跨回调持有）。
+    func accept(_ sampleBuffer: CMSampleBuffer) {
+        lastProcMs = nowMs()     // 采集节流（shouldProcess 100ms tick）；发送节流在流水线内
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        framesProc += 1
+        lastBW = CVPixelBufferGetWidth(pixelBuffer)
+        lastBH = CVPixelBufferGetHeight(pixelBuffer)
+        guard let copied = Self.deepCopy(pixelBuffer) else { return }
+        // 上一帧还在编码中：丢弃本帧（实时流旧帧无价值，防积压）
+        workItem?.cancel()
+        let item = DispatchWorkItem { [weak self, weak item] in
+            guard let self = self, item?.isCancelled != true else { return }
+            if let (jpeg, w, h) = self.processCopied(copied) {
+                self.onSend?(jpeg, w, h)
+            }
+        }
+        workItem = item
+        workQueue.async(item: item)
+    }
+
+    /// 深拷贝像素缓冲（逐平面/逐行拷贝，兼容 BGRA 与 YUV 双平面，不要求两端布局一致）
+    private static func deepCopy(_ pb: CVPixelBuffer) -> CVPixelBuffer? {
+        var out: CVPixelBuffer?
+        guard CVPixelBufferCreate(kCFAllocatorDefault, CVPixelBufferGetWidth(pb),
+                                  CVPixelBufferGetHeight(pb), CVPixelBufferGetPixelFormatType(pb),
+                                  nil, &out) == kCVReturnSuccess, let dst = out else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        CVPixelBufferLockBaseAddress(dst, [])
+        defer {
+            CVPixelBufferUnlockBaseAddress(dst, [])
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        }
+        let planes = CVPixelBufferIsPlanar(pb) ? CVPixelBufferGetPlaneCount(pb) : 0
+        for p in 0..<max(1, planes) {
+            let s = planes > 0 ? CVPixelBufferGetBaseAddressOfPlane(pb, p) : CVPixelBufferGetBaseAddress(pb)
+            let d = planes > 0 ? CVPixelBufferGetBaseAddressOfPlane(dst, p) : CVPixelBufferGetBaseAddress(dst)
+            guard let src = s, let dstp = d else { return nil }
+            let h = planes > 0 ? CVPixelBufferGetHeightOfPlane(pb, p) : CVPixelBufferGetHeight(pb)
+            let srcRow = planes > 0 ? CVPixelBufferGetBytesPerRowOfPlane(pb, p) : CVPixelBufferGetBytesPerRow(pb)
+            let dstRow = planes > 0 ? CVPixelBufferGetBytesPerRowOfPlane(dst, p) : CVPixelBufferGetBytesPerRow(dst)
+            let rowLen = min(srcRow, dstRow)
+            for r in 0..<h {
+                memmove(dstp + r * dstRow, src + r * srcRow, rowLen)
+            }
+        }
+        return dst
+    }
+
+    /// 完整单帧流水线（workQueue 串行执行）；返回 (jpeg, w, h) 表示需要发送，nil 表示本帧跳过。
+    private func processCopied(_ pixelBuffer: CVPixelBuffer) -> (Data, Int, Int)? {
         autoreleasepool {
             let now0 = nowMs()
             lock.lock(); let c = config; lock.unlock()
-            lastProcMs = now0     // 采集节流（shouldProcess 100ms tick）；发送节流移到下面的发送点
-            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
             let bw = CVPixelBufferGetWidth(pixelBuffer)
             let bh = CVPixelBufferGetHeight(pixelBuffer)
-            framesProc += 1
-            lastBW = bw; lastBH = bh
 
             // ROI 像素区（归一化 → 像素，夹到画面内）
             let x0 = max(0, min(bw - 1, Int((c.roiLeft * Double(bw)).rounded())))
