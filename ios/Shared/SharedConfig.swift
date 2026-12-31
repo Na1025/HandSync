@@ -97,7 +97,11 @@ struct SenderConfig: Codable, Equatable {
 
     static func loadOverride() -> SenderConfig? {
         guard let d = sharedDefaults()?.data(forKey: overrideKey) else { return nil }
-        return try? JSONDecoder().decode(SenderConfig.self, from: d)
+        guard var c = try? JSONDecoder().decode(SenderConfig.self, from: d) else { return nil }
+        // 消毒：mode=render（CIContext 渲染）已被分段通电证实必死，设备上旧残留一律回落正式路径，
+        // 防止新包装机后启动即渲染秒死（远程推送救不了启动期死亡，必须在此拦截）
+        if c.diagMode == "render" { c.diagMode = "full" }
+        return c
     }
 
     /// 恢复默认：删除覆盖配置
@@ -125,7 +129,7 @@ struct SenderConfig: Codable, Equatable {
             maxWidth: i("maxWidth", 1280), quality: i("quality", 75),
             intervalMs: i("intervalMs", 200), stableMs: i("stableMs", 250),
             trim: obj["trim"] as? String ?? "row",
-            diagMode: obj["mode"] as? String ?? "full"
+            diagMode: validMode(obj["mode"] as? String ?? "full")
         )
         return c.roiValid ? c : nil
     }
