@@ -14,6 +14,7 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var config: SenderConfig?
     private var status = ExtStatus.load()
     private var lastDbgMs: Double = 0           // 诊断上报节流（约 3s 一条）
+    private var lastDbgSent = -1                // 上次上报时的已发帧数（变化即立即上报，标记死亡前阶段）
 
     // MARK: - 生命周期
 
@@ -104,15 +105,19 @@ class SampleHandler: RPBroadcastSampleHandler {
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         // 只处理视频帧；系统可能同时回调音频（.audioApp = App 音频 / .audio = 麦克风），与手牌 ROI 无关，直接忽略
         guard sampleBufferType == .video else { return }
-        // 诊断上报（约 3s 一条）放在就绪检查**之前**：即使帧送到了未完成启动的实例也能在服务端 diag 留痕，
-        // proc=-2 标记"收到视频帧但本实例 processor/client 未就绪"（区分"系统没喂帧"与"帧送错了实例"）
+        // 诊断上报（约 3s 一条；sent 变化时立即一条）放在就绪检查**之前**：即使帧送到了未完成启动的
+        // 实例也能在服务端 diag 留痕，proc=-2 标记"收到视频帧但本实例未就绪"。stage 标记发帧流水线
+        // 阶段（0=收到帧 1=render 完成 2=JPEG 编码完成 3=已派发送）：扩展若被系统杀死，弹窗前最后
+        // 一条 diag 的 stage 直接指认死亡环节；首帧发送成功立即上报，保证至少一条 stage=3。
         let nowDbg = CACurrentMediaTime() * 1000
-        if nowDbg - lastDbgMs > 3000 {
+        let sentNow = processor?.framesSent ?? -1
+        if sentNow != lastDbgSent || nowDbg - lastDbgMs > 3000 {
             lastDbgMs = nowDbg
+            lastDbgSent = sentNow
             if let p = processor {
                 client?.sendDbg(proc: p.framesProc, black: p.blackTotal,
                                 blackStreak: p.blackStreak, sent: p.framesSent,
-                                bw: p.lastBW, bh: p.lastBH)
+                                bw: p.lastBW, bh: p.lastBH, stage: p.lastStage)
             } else {
                 client?.sendDbg(proc: -2, black: -1, blackStreak: -1, sent: -1, bw: -1, bh: -1)
             }
