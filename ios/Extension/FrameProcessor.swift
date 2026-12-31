@@ -41,7 +41,11 @@ final class FrameProcessor {
 
     init(config: SenderConfig) {
         self.config = config
-        self.ciContext = CIContext(options: [.workingColorSpace: NSNull()])
+        // 关键修复：广播扩展进程不可靠支持 GPU（Metal），真实像素渲染一执行 GPU 管线就触发系统杀扩展
+        // （iOS 15 弹「尝试开始无效的直播会话」）。A 包因裁剪坐标 bug render 被短路成零填充、从未真正
+        // 执行 GPU 管线，故"零帧稳定"造成了"render 安全"的误判。改用 CPU 软件渲染后整条流水线零 GPU
+        // （JPEG/CGContext/缩略图本就是纯 CPU），≤640 宽 ROI 的软件渲染在 4fps 下 CPU 开销可忽略。
+        self.ciContext = CIContext(options: [.workingColorSpace: NSNull(), .useSoftwareRenderer: true])
     }
 
     private func nowMs() -> Double { CACurrentMediaTime() * 1000 }
