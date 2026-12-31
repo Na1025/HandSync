@@ -23,6 +23,8 @@ final class SyncClient: NSObject {
     private var pingTimer: DispatchSourceTimer?
     private var reconnectWork: DispatchWorkItem?
     private var lastRoiDropLog = 0.0
+    private(set) var sendErr = 0            // roi_frame 发送回调报错累计（dbg 的 err 字段）
+    private(set) var dropNoTask = 0         // 未连接时丢弃的 roi_frame 数（dbg 的 noTask 字段）
     private var lastRealDbgMs: Double = 0    // 最近一次真实帧计数 dbg 的时间（存活基线避免盖掉真实计数）
     private(set) var reconnects = 0          // 断线重连累计次数（诊断：alive 基线 dbg 的 black 哨兵 = -(reconnects+1)）
 
@@ -59,7 +61,8 @@ final class SyncClient: NSObject {
     /// sharing=false 时 image 为空串（对端隐藏）；未上线直接丢帧（实时流旧帧无意义，与 Android 一致）。
     func sendRoiFrame(jpeg: Data, width: Int, height: Int, sharing: Bool) {
         queue.async { [weak self] in
-            guard let self = self, let task = self.task else { return }
+            guard let self = self else { return }
+            guard let task = self.task else { self.dropNoTask += 1; return }
             let obj: [String: Any] = [
                 "type": "roi_frame",
                 "senderId": self.senderId,
@@ -74,6 +77,7 @@ final class SyncClient: NSObject {
                   let text = String(data: data, encoding: .utf8) else { return }
             task.send(.string(text)) { [weak self] err in
                 if let err = err, let self = self {
+                    self.sendErr += 1
                     let now = CACurrentMediaTime() * 1000
                     if now - self.lastRoiDropLog > 1000 {
                         self.lastRoiDropLog = now
@@ -94,6 +98,7 @@ final class SyncClient: NSObject {
                 "type": "dbg", "senderId": self.senderId,
                 "proc": proc, "black": black, "blackStreak": blackStreak,
                 "sent": sent, "bw": bw, "bh": bh, "stage": stage,
+                "err": self.sendErr, "noTask": self.dropNoTask,
                 "ts": Int64(Date().timeIntervalSince1970 * 1000),
             ]
             guard JSONSerialization.isValidJSONObject(obj),
