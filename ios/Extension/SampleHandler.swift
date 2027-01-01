@@ -11,6 +11,7 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     private var client: SyncClient?
     private var processor: FrameProcessor?
+    private var rawSender: RawFrameSender?      // raw 直传模式：扩展零图像处理，YUV 分块直发服务端（终局方案）
     private var config: SenderConfig?
     private var status = ExtStatus.load()
     private var lastDbgMs: Double = 0           // 诊断上报节流（约 3s 一条）
@@ -59,7 +60,22 @@ class SampleHandler: RPBroadcastSampleHandler {
         proc.onSend = { [weak self] jpeg, w, h in
             self?.client?.sendRoiFrame(jpeg: jpeg, width: w, height: h, sharing: true)
         }
+        // 阶段探针：瞬发一条 dbg（几十字节），死亡环节精确到 render/编码/派发
+        proc.onStage = { [weak self] in
+            guard let self = self, let p = self.processor else { return }
+            self.client?.sendDbg(proc: p.framesProc, black: p.blackTotal,
+                                 blackStreak: p.blackStreak, sent: p.framesSent,
+                                 bw: p.lastBW, bh: p.lastBH, stage: p.lastStage)
+        }
         processor = proc
+        // raw 直传模式（终局方案）：扩展只做 memcpy 级 ROI 字节搬运，拼块与 YUV→JPEG 全在服务端
+        // ios_sender 模块完成，服务端转出 roi_frame 与安卓协议完全一致（安卓接收端零改动）。
+        // 扩展内任何真实图像处理（渲染/编码）已被分段通电证实会触发系统终止广播，raw 全部绕开。
+        let raw = RawFrameSender(config: cfg)
+        raw.onChunk = { [weak self] obj in
+            self?.client?.sendRawJson(obj)
+        }
+        rawSender = raw
     }
 
     /// 服务端下发的控制消息：cfg=ROI 校准（热生效）；cmd{action:"stop"}=主 App「关闭发送」
@@ -72,6 +88,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             client?.disconnect()
             client = nil
             processor = nil
+            rawSender = nil
             // ReplayKit 只有 finishBroadcastWithError 这一个结束接口；用用户主动停止的文案
             finishBroadcastWithError(NSError(domain: "handsync", code: 0,
                                              userInfo: [NSLocalizedDescriptionKey: "已停止共享"]))
@@ -80,6 +97,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         if type == "cfg", let cfg = SenderConfig.fromServerCfg(obj) {
             SenderConfig.saveOverride(cfg)
             processor?.update(config: cfg)
+            rawSender?.update(config: cfg)
             config = cfg
             os_log(.default, "cfg applied roi=[\(cfg.roiLeft),\(cfg.roiTop),\(cfg.roiRight),\(cfg.roiBottom)] trim=\(cfg.trim, privacy: .public) q=\(cfg.quality)")
             setStatus(.live, detail: "配置已更新 roi=[\(cfg.roiLeft),\(cfg.roiTop),\(cfg.roiRight),\(cfg.roiBottom)] \(cfg.isRectTrim ? "矩形" : "横条")", peers: status.peerCount)
@@ -98,6 +116,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         client?.disconnect()
         client = nil
         processor = nil
+        rawSender = nil
     }
 
     // MARK: - 视频帧
@@ -110,17 +129,30 @@ class SampleHandler: RPBroadcastSampleHandler {
         // 阶段（0=收到帧 1=render 完成 2=JPEG 编码完成 3=已派发送）：扩展若被系统杀死，弹窗前最后
         // 一条 diag 的 stage 直接指认死亡环节；首帧发送成功立即上报，保证至少一条 stage=3。
         let nowDbg = CACurrentMediaTime() * 1000
-        let sentNow = processor?.framesSent ?? -1
+        let mode = config?.diagMode ?? "raw"
+        let raw = mode == "raw"
+        // 诊断按模式取对应计数器（sent 变化即上报，弹窗前最后一条 diag 精确指认死亡前阶段）：
+        // raw→RawFrameSender（stage: 0=收到帧 1=YUV 读取完成 3=分块已派发送）；诊断模式→FrameProcessor 原语义
+        let sentNow = raw ? (rawSender?.framesSent ?? -1) : (processor?.framesSent ?? -1)
         if sentNow != lastDbgSent || nowDbg - lastDbgMs > 3000 {
             lastDbgMs = nowDbg
             lastDbgSent = sentNow
-            if let p = processor {
+            if raw, let r = rawSender {
+                client?.sendDbg(proc: r.framesProc, black: 0, blackStreak: 0,
+                                sent: r.framesSent, bw: r.lastW, bh: r.lastH, stage: r.lastStage)
+            } else if !raw, let p = processor {
                 client?.sendDbg(proc: p.framesProc, black: p.blackTotal,
                                 blackStreak: p.blackStreak, sent: p.framesSent,
                                 bw: p.lastBW, bh: p.lastBH, stage: p.lastStage)
             } else {
                 client?.sendDbg(proc: -2, black: -1, blackStreak: -1, sent: -1, bw: -1, bh: -1)
             }
+        }
+        // raw 直传：扩展零处理直发，不经过 FrameProcessor（其渲染/编码路径已证实触发系统终止广播）；
+        // 节流与 ROI 字节搬运都在 RawFrameSender.handle 内（memcpy 级 <2ms）
+        if raw {
+            rawSender?.handle(sampleBuffer)
+            return
         }
         guard let processor = processor else { return }
         // 节流前置检查：窗口未开直接丢弃（广播最高 60fps，先挡掉再谈压缩）
