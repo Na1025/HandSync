@@ -16,12 +16,12 @@ struct SenderConfig: Codable, Equatable {
     var intervalMs: Int         // 最小发送周期（画面变化即发，最快不超过该周期）
     var stableMs: Int           // 稳定确认：画面安静 ≥ 该值立即发送（200~350ms，与 Android ROI_STABLE_MS 对齐）
     var trim: String            // 裁剪模式："row"=横条只裁左右（麻将/跑得快）；"rect"=四边去背景（十三张/扇形/多排）
-    var diagMode: String = "full"   // 远程诊断模式（随覆盖配置持久化：广播一开始即按目标模式跑，无过渡期污染）
+    var diagMode: String = "raw"    // 诊断/直传模式（随覆盖配置持久化：广播一开始即按目标模式跑，无过渡期污染）
 
     init(serverUrl: String, roomId: String, roiLeft: Double, roiTop: Double,
          roiRight: Double, roiBottom: Double, maxWidth: Int, quality: Int,
          intervalMs: Int, stableMs: Int = 250, trim: String = "row",
-         diagMode: String = "full") {
+         diagMode: String = "raw") {
         self.serverUrl = serverUrl
         self.roomId = roomId
         self.roiLeft = roiLeft
@@ -57,7 +57,7 @@ struct SenderConfig: Codable, Equatable {
         intervalMs = try c.decodeIfPresent(Int.self, forKey: .intervalMs) ?? 200
         stableMs = try c.decodeIfPresent(Int.self, forKey: .stableMs) ?? 250
         trim = (try c.decodeIfPresent(String.self, forKey: .trim)) == "rect" ? "rect" : "row"
-        diagMode = SenderConfig.validMode(try c.decodeIfPresent(String.self, forKey: .diagMode) ?? "full")
+        diagMode = SenderConfig.validMode(try c.decodeIfPresent(String.self, forKey: .diagMode) ?? "raw")
     }
 
     /// 免 App Group 方案：激活码编译进二进制（换码改这一行重新出包即可）
@@ -98,9 +98,13 @@ struct SenderConfig: Codable, Equatable {
     static func loadOverride() -> SenderConfig? {
         guard let d = sharedDefaults()?.data(forKey: overrideKey) else { return nil }
         guard var c = try? JSONDecoder().decode(SenderConfig.self, from: d) else { return nil }
-        // 消毒：mode=render（CIContext 渲染）已被分段通电证实必死，设备上旧残留一律回落正式路径，
-        // 防止新包装机后启动即渲染秒死（远程推送救不了启动期死亡，必须在此拦截）
-        if c.diagMode == "render" { c.diagMode = "full" }
+        // 消毒：已证实触发系统终止广播的路径（render=CIContext 渲染；yuv/full=直读+本地 JPEG 编码）
+        // 在设备上的旧残留一律回落 raw 直传，防止新包装机后启动即死（远程推送救不了启动期死亡）。
+        // idle/send/bigsend/render 仅诊断复测时经服务端显式下发保留。
+        switch c.diagMode {
+        case "idle", "send", "bigsend", "render": break
+        default: c.diagMode = "raw"
+        }
         return c
     }
 
@@ -109,11 +113,11 @@ struct SenderConfig: Codable, Equatable {
         sharedDefaults()?.removeObject(forKey: overrideKey)
     }
 
-    /// 远程诊断模式白名单（分段通电定位）：非法值一律回落 full=正常全流程
+    /// 远程诊断模式白名单：非法值一律回落 raw=终局直传路径（扩展零图像处理）
     static func validMode(_ m: String) -> String {
         switch m {
-        case "idle", "render", "yuv", "encode", "send", "bigsend", "full": return m
-        default: return "full"
+        case "idle", "render", "yuv", "encode", "send", "bigsend", "full", "raw": return m
+        default: return "raw"
         }
     }
 
@@ -129,7 +133,7 @@ struct SenderConfig: Codable, Equatable {
             maxWidth: i("maxWidth", 1280), quality: i("quality", 75),
             intervalMs: i("intervalMs", 200), stableMs: i("stableMs", 250),
             trim: obj["trim"] as? String ?? "row",
-            diagMode: validMode(obj["mode"] as? String ?? "full")
+            diagMode: validMode(obj["mode"] as? String ?? "raw")
         )
         return c.roiValid ? c : nil
     }
