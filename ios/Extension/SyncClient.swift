@@ -88,6 +88,17 @@ final class SyncClient: NSObject {
         }
     }
 
+    /// 通用 JSON 文本帧发送（raw 直传模式的 yuv_chunk 分块走这里）；未连接直接丢弃（实时流旧块无意义）
+    func sendRawJson(_ obj: [String: Any]) {
+        queue.async { [weak self] in
+            guard let self = self, let task = self.task else { return }
+            guard JSONSerialization.isValidJSONObject(obj),
+                  let data = try? JSONSerialization.data(withJSONObject: obj),
+                  let text = String(data: data, encoding: .utf8) else { return }
+            task.send(.string(text)) { _ in }
+        }
+    }
+
     /// 诊断上报（约 3s 一条）：服务端存进 sender_status 的 diag，curl 可见，用于无 Mac 调试扩展链路。
     /// proc>=0 为真实计数（来自视频帧回调）；proc<0 为基线哨兵：-3=join 确认后的启动基线，-1=心跳存活基线，-2=收到帧但实例未就绪（SampleHandler 上报）。
     func sendDbg(proc: Int, black: Int, blackStreak: Int, sent: Int, bw: Int, bh: Int, stage: Int = -1) {
