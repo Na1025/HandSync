@@ -1,6 +1,7 @@
 import CoreVideo
 import CoreMedia
 import Foundation
+import QuartzCore
 
 /// iOS 发送端终局方案（raw 直传）：扩展只做"搬运工"——按 ROI 读 YUV420SP 原始字节、分块直发。
 /// 零 CoreImage / 零 ImageIO / 零 CGContext / 零裁剪 / 零检测 / 零编码。
